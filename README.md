@@ -4,7 +4,7 @@ For the weary ⁴⁰Ar/³⁹Ar geochronologist who wants to extract some nice ag
 If your data is from a mass spectrometer, run it past SimplAr. Create plateaus, isochrons, PDPs, mixture modelling, stack aliquots, combine experiments (maybe some incremental heating and fusion ages?), calibrate your standards through astronomical or joint determination pathways. Create J-vales in 2D or 3D and use the flux covariance for your ages, or recalculate ages on different calibrations. 
 From reducing your flux monitor data to a final image and dataset export, this fully independent software lets you take data from any mass spec and process it in bulk. 
 
-Made to be simple, easy to use, and with all the best functions functions from the legacy programs. Hope you like it..
+Made to be simple, easy to use, and with all the best functions from the legacy programs. Hope you like it..
 
 ## The tools
 
