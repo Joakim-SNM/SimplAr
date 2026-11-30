@@ -192,6 +192,12 @@ def test_standards_window():
     mon.list.setCurrentRow(ids.index('FCs'))
     acs = [i for i in range(mon.ics.rowCount()) if mon.ics.cellWidget(i, 0).currentText() == 'ACs']
     assert acs and mon.ics.cellWidget(acs[0], 1).currentText() == 'other / this'
+    # an R in the library keeps its pair; a new row chooses one
+    assert not any(mon.ics.cellWidget(i, j).isEnabled()
+                   for i in range(mon.ics.rowCount()) for j in (0, 1))
+    mon.ics.add_row()
+    assert mon.ics.cellWidget(mon.ics.rowCount() - 1, 0).isEnabled()
+    mon.ics.removeRow(mon.ics.rowCount() - 1)
     mon.ics.item(acs[0], 2).setText('0.0417')
     mon.list.setCurrentRow(ids.index('ACs'))
     assert mon.rows[ids.index('ACs')]['intercalibrations'][0]['R'] == 0.0417
@@ -216,6 +222,24 @@ def test_standards_window():
     assert not se.check(lib), se.check(lib)
     assert se.default_route(lib, 'TCs')['name'] == 'TCs via FCs'
     ok('route TCs → FCs → Phillips built step by step and made the TCs default')
+    # a step against the published direction shows the R it uses, and the
+    # summary gives the published value and its inversion
+    QInputDialog.getText = staticmethod(lambda *a, **k: ('FCs via ACs', True))
+    rt._add()
+    rt.mon.setCurrentText('FCs')
+    i = next(i for i in range(rt.next.count()) if rt.next.itemText(i).startswith('→ ACs'))
+    rt.next.setCurrentIndex(i)
+    rt._add_step()
+    st = rt._steps[-1]
+    assert (st['num'], st['den']) == ('ACs', 'FCs'), st
+    R = 1 / st['R']
+    assert rt.steps.item(0).text().startswith(f"FCs → ACs:  R(FCs/ACs) = {R:.6g}"), \
+        rt.steps.item(0).text()
+    summ = rt.derived.text()
+    assert f"R(ACs/FCs) = {st['R']:g}" in summ and 'inverted' in summ, summ
+    assert 'Not usable yet: ACs has no calibration; add a step to a standard that has one (' \
+        in summ and 'A1' in summ.split('has one (')[1], summ
+    ok('FCs → ACs shows R(FCs/ACs) = 1/R(ACs/FCs); the summary gives both')
 
 
 def test_data_folders():

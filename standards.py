@@ -236,6 +236,35 @@ def pm_text(v, s, sig=6):
     return f'{vt} ± {s:.{d}f}'
 
 
+def step_travel(st):
+    """A route step as R(from/to), the way the route goes: (R, ±1σ, inverted),
+    inverted when the published R is to/from (1/R, σ/R²)."""
+    R, s = float(st['R']), float(st.get('R_1s') or 0.0)
+    if st['num'] == st['from']:
+        return R, s, False
+    return 1.0 / R, s / R**2, True
+
+
+def step_text(st):
+    """'FCs → ACs:  R(FCs/ACs) = 23.9768 ± 0.0063, Niespolo et al. (2017)'."""
+    R, s, _ = step_travel(st)
+    return (f"R({st['from']}/{st['to']}) = {pm_text(R, s)}, "
+            f"{st.get('source') or 'no source'}")
+
+
+def step_summary(k, st):
+    """One line on a route step: the published R and, when the route goes the
+    other way, its inversion."""
+    R, s, inv = step_travel(st)
+    pub = (f"R({st['num']}/{st['den']}) = "
+           f"{pm_text(float(st['R']), float(st.get('R_1s') or 0.0))}")
+    head = f"Step {k}, {st['from']} → {st['to']}: {st.get('source') or 'no source'}, {pub}"
+    if not inv:
+        return head + ', used as published.'
+    return (f"{head}; inverted for this direction: R({st['from']}/{st['to']}) = "
+            f"1/{float(st['R']):g} = {pm_text(R, s)} (±1σ = σ/R²).")
+
+
 def r_text(ic, std_id='std'):
     """'R(FCs/A1) = 4.0819 ± 0.0007' as printed."""
     num, den = ('FCs', std_id) if ic.get('ratio') == 'FCs/std' else (std_id, 'FCs')
@@ -372,6 +401,29 @@ def _same_step(a, b):
             and abs(float(a.get('R_1s', 0)) - float(b.get('R_1s', 0))) <= 1e-12 * max(1.0, abs(float(b.get('R_1s', 0)))))
 
 
+def _no_calibration(lib, at, seen):
+    """Why a route ending at *at* has no age, and where it could go on to."""
+    # the nearest standards with a calibration, out of those not visited yet
+    frontier, visited, found, dist = [at], set(seen), [], 0
+    while frontier and not found:
+        dist += 1
+        nxt = []
+        for sid in frontier:
+            for st in steps_from(lib, sid, visited):
+                if st['to'] not in visited:
+                    visited.add(st['to'])
+                    nxt.append(st['to'])
+        found = [sid for sid in nxt if calibrations_of(lib, sid)]
+        frontier = nxt
+    if not found:
+        return f'{at} has no calibration, and no standard with one can be reached from it'
+    names = ', '.join(found)
+    if dist == 1:
+        return f'{at} has no calibration; add a step to a standard that has one ({names})'
+    return (f'{at} has no calibration, nor do the standards one step on; '
+            f'{names} can be reached in {dist} steps')
+
+
 def route_problems(route, lib):
     """What is wrong with a route, as a list of sentences (empty when usable)."""
     errs = []
@@ -393,7 +445,9 @@ def route_problems(route, lib):
             break
         seen.append(at)
     cal = find(lib, 'calibrations', route.get('calibration'))
-    if cal is None:
+    if not calibrations_of(lib, at):
+        errs.append(_no_calibration(lib, at, seen))
+    elif cal is None:
         errs.append(f'calibration "{route.get("calibration")}" is not in the library')
     elif cal.get('standard', 'FCs') != at:
         errs.append(f'the route ends at {at}, but "{cal["name"]}" is a calibration of '
@@ -1145,26 +1199,18 @@ class StandardPage(_Page):
         bl2.addLayout(self._row_buttons(self.ages))
         bl2.addWidget(_note('The ages authors have used for this monitor. The Recalculator and age '
                             'combiner offers them as the monitor age of a published dataset.'))
-        self._cals_lbl = QLabel('Calibrations of this standard (kept under Calibrations; '
-                                'double-click to open there):')
-        self._cals_lbl.setWordWrap(True)
-        self.cals = QListWidget()
-        self.cals.setMaximumHeight(110)
-        self.cals.itemDoubleClicked.connect(self._go_to_calibration)
-        bl2.addWidget(self._cals_lbl)
-        bl2.addWidget(self.cals)
         v.addWidget(box2, 1)
         self.derived = _note('')
         v.addWidget(self.derived)
 
-    def _go_to_calibration(self, item):
-        name = self._cal_names[self.cals.row(item)]
-        ed = self.editor
-        page = next(p for p in ed.pages if p.section == 'calibrations')
-        ed.tabs.setCurrentWidget(page)
-        names = [r.get('name') for r in page.rows]
-        if name in names:
-            page.list.setCurrentRow(names.index(name))
+    def _lock_pair(self, i):
+        """An R already in the library belongs to one pair of standards, one
+        way round: its Other and Ratio stay as published.  A row added here
+        chooses them."""
+        for j in (0, 1):
+            cb = self.ics.cellWidget(i, j)
+            cb.setEnabled(False)
+            cb.setToolTip('As published with this R. For another standard, add a row.')
 
     def _mark_holder(self, i, holder):
         """A row stored with another standard: its Other is that standard."""
@@ -1261,17 +1307,10 @@ class StandardPage(_Page):
         self.ics.blockSignals(True)
         self.ics.set_rows(rows)
         for i, h in enumerate(holders):
+            self._lock_pair(i)
             self._mark_holder(i, h)
         self.ics.blockSignals(False)
         self.ages.set_rows(r.get('published_ages') or [])
-        self.cals.clear()
-        self._cal_names = []
-        for c in calibrations_of(self.editor.lib, sid):
-            self.cals.addItem(f"{pm_text(float(c['age']), float(c.get('age_1s') or 0))} Ma  ·  "
-                              f"{c['name']}  ·  {c.get('decay_constant') or 'no λ'}")
-            self._cal_names.append(c['name'])
-        self.cals.setVisible(bool(self._cal_names))
-        self._cals_lbl.setVisible(bool(self._cal_names))
         self.derived.setText(self._derived(r))
 
     def _derived(self, r):
@@ -1360,10 +1399,14 @@ class RoutePage(_Page):
         g.addWidget(QLabel('Decay constant'), 6, 0)
         g.addWidget(self.lam, 6, 1, 1, 3)
         g.addWidget(self.default, 7, 1, 1, 3)
+        box = QGroupBox('Summary')
+        bl = QVBoxLayout(box)
         self.derived = QLabel('')
         self.derived.setWordWrap(True)
         self.derived.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        g.addWidget(self.derived, 8, 0, 1, 4)
+        self.derived.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        bl.addWidget(self.derived)
+        g.addWidget(box, 8, 0, 1, 4)
         g.setRowStretch(9, 1)
         self._steps = []
 
@@ -1375,16 +1418,12 @@ class RoutePage(_Page):
         lib = self.editor.lib
         self.steps.clear()
         for st in self._steps:
-            self.steps.addItem(f"{st['from']} → {st['to']}:  R({st['num']}/{st['den']}) = "
-                               f"{pm_text(st['R'], st.get('R_1s') or 0.0)}, "
-                               f"{st.get('source') or 'no source'}")
+            self.steps.addItem(f"{st['from']} → {st['to']}:  {step_text(st)}")
         visited = [self.mon.currentText()] + [st['to'] for st in self._steps]
         self._cands = steps_from(lib, self._end(), visited)
         self.next.clear()
         for st in self._cands:
-            self.next.addItem(f"→ {st['to']}:  R({st['num']}/{st['den']}) = "
-                              f"{pm_text(st['R'], st.get('R_1s') or 0.0)}, "
-                              f"{st.get('source') or 'no source'}")
+            self.next.addItem(f"→ {st['to']}:  {step_text(st)}")
         self.next.setEnabled(bool(self._cands))
         cals = calibrations_of(lib, self._end())
         self.cal.blockSignals(True)
@@ -1437,24 +1476,25 @@ class RoutePage(_Page):
 
     def _show(self):
         r = self._route()
+        steps = '\n'.join(step_summary(k + 1, st) for k, st in enumerate(self._steps))
+        steps = steps + '\n\n' if steps else ''
         errs = route_problems(r, self.editor.lib)
         if errs:
-            self.derived.setText('Not usable yet: ' + '; '.join(errs) + '.')
+            self.derived.setText(steps + 'Not usable yet: ' + '; '.join(errs) + '.')
             return
         try:
             import arar_math as am
             c = am.route_cfg(r, self.editor.lib)
             t = am.monitor_age(c)
         except Exception as e:
-            self.derived.setText(f'Not usable: {e}')
+            self.derived.setText(steps + f'Not usable: {e}')
             return
-        prod = ' · '.join(f"{st['R']:g}" if st['num'] == st['from'] else f"1/{st['R']:g}"
-                          for st in self._steps)
+        prod = ' · '.join(f"{step_travel(st)[0]:.6g}" for st in self._steps)
         end = self._end()
         eq = (f"e^(λ t_{r['monitor']}) − 1 = {prod + ' · ' if prod else ''}(e^(λ t_{end}) − 1)"
               if self._steps else '')
-        self.derived.setText(f"{route_line(r)}\n{eq}\n{r['monitor']} = {t:.6g} Ma on this route."
-                             .replace('\n\n', '\n'))
+        tail = [route_line(r), eq, f"{r['monitor']} = {t:.6g} Ma on this route."]
+        self.derived.setText(steps + '\n'.join(x for x in tail if x))
 
     # --- _Page -----------------------------------------------------------
     def blank(self):
