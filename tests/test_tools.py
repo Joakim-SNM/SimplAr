@@ -73,6 +73,12 @@ def test_launcher_and_about():
     ok('About document builds, equations rendered to the cache folder')
     assert DATA in w.data_lbl.text()
     ok('launcher shows the data folder')
+    cff = open(os.path.join(ROOT, 'CITATION.cff'), encoding='utf-8').read()
+    ver = next(l.split(':', 1)[1].strip().strip('"') for l in cff.splitlines()
+               if l.startswith('version:'))
+    assert ver == am.SIMPLAR_VERSION, (ver, am.SIMPLAR_VERSION)
+    assert f'version {am.SIMPLAR_VERSION}' in html and 'Citing SimplAr' in html
+    ok(f'version {ver} the same in CITATION.cff and the tools; About says how to cite')
 
 
 def test_every_window_opens():
@@ -91,6 +97,23 @@ def test_every_window_opens():
         w.show()
     app.processEvents()
     ok(', '.join(names))
+
+    # the same keys in every tool: Ctrl+S / Ctrl+O sessions, Ctrl+E figure,
+    # Ctrl+Shift+E data; on the menu where a tool has one
+    from PyQt5.QtWidgets import QShortcut, QAction
+    want = {'Flux monitors': {'Ctrl+S', 'Ctrl+O', 'Ctrl+E', 'Ctrl+Shift+E'},
+            'Flux regression': {'Ctrl+S', 'Ctrl+O', 'Ctrl+E', 'Ctrl+Shift+E'},
+            'Plateau & isochron': {'Ctrl+S', 'Ctrl+O', 'Ctrl+E', 'Ctrl+Shift+E'},
+            'Age distribution': {'Ctrl+S', 'Ctrl+O', 'Ctrl+E', 'Ctrl+Shift+E'},
+            'Recalculator and age combiner': {'Ctrl+S', 'Ctrl+O', 'Ctrl+Shift+E'}}
+    for title, keys in want.items():
+        w = names[title]
+        have = {sc.key().toString() for sc in w.findChildren(QShortcut)}
+        have |= {a.shortcut().toString() for a in w.findChildren(QAction)}
+        assert keys <= have, (title, keys - have)
+        for m in w.menuBar().actions():          # no empty menus
+            assert [a for a in m.menu().actions() if a.text()], (title, m.text())
+    ok('shortcuts for sessions and exports in every tool; menus hold their items')
 
 
 def test_isochron_atmospheric_in_view():
@@ -169,6 +192,12 @@ def test_standards_window():
     mon.list.setCurrentRow(ids.index('FCs'))
     acs = [i for i in range(mon.ics.rowCount()) if mon.ics.cellWidget(i, 0).currentText() == 'ACs']
     assert acs and mon.ics.cellWidget(acs[0], 1).currentText() == 'other / this'
+    # an R in the library keeps its pair; a new row chooses one
+    assert not any(mon.ics.cellWidget(i, j).isEnabled()
+                   for i in range(mon.ics.rowCount()) for j in (0, 1))
+    mon.ics.add_row()
+    assert mon.ics.cellWidget(mon.ics.rowCount() - 1, 0).isEnabled()
+    mon.ics.removeRow(mon.ics.rowCount() - 1)
     mon.ics.item(acs[0], 2).setText('0.0417')
     mon.list.setCurrentRow(ids.index('ACs'))
     assert mon.rows[ids.index('ACs')]['intercalibrations'][0]['R'] == 0.0417
@@ -193,6 +222,24 @@ def test_standards_window():
     assert not se.check(lib), se.check(lib)
     assert se.default_route(lib, 'TCs')['name'] == 'TCs via FCs'
     ok('route TCs → FCs → Phillips built step by step and made the TCs default')
+    # a step against the published direction shows the R it uses, and the
+    # summary gives the published value and its inversion
+    QInputDialog.getText = staticmethod(lambda *a, **k: ('FCs via ACs', True))
+    rt._add()
+    rt.mon.setCurrentText('FCs')
+    i = next(i for i in range(rt.next.count()) if rt.next.itemText(i).startswith('→ ACs'))
+    rt.next.setCurrentIndex(i)
+    rt._add_step()
+    st = rt._steps[-1]
+    assert (st['num'], st['den']) == ('ACs', 'FCs'), st
+    R = 1 / st['R']
+    assert rt.steps.item(0).text().startswith(f"FCs → ACs:  R(FCs/ACs) = {R:.6g}"), \
+        rt.steps.item(0).text()
+    summ = rt.derived.text()
+    assert f"R(ACs/FCs) = {st['R']:g}" in summ and 'inverted' in summ, summ
+    assert 'Not usable yet: ACs has no calibration; add a step to a standard that has one (' \
+        in summ and 'A1' in summ.split('has one (')[1], summ
+    ok('FCs → ACs shows R(FCs/ACs) = 1/R(ACs/FCs); the summary gives both')
 
 
 def test_data_folders():
@@ -569,16 +616,20 @@ def test_arprob_as_sample():
     d = tempfile.mkdtemp()
     a = pp.ProbabilityWindow()
     for i, rstd in enumerate((5.70, 5.72, 5.75)):
+        # the third is R relative to FCs (as published by Storey et al. 2007)
+        Rs = (11.40 + 0.01 * i, 11.41, 11.39, 11.405) if i < 2 else (1.962, 1.963, 1.961, 1.9625)
         st = [dict(label=chr(65 + k), age=55.0, err2s=0.05, r4039=R, err_r4039=0.004,
                    pct39Ar=25, status='normal')
-              for k, R in enumerate((11.40 + 0.01 * i, 11.41, 11.39, 11.405))]
+              for k, R in enumerate(Rs)]
         f = os.path.join(d, f's{i}.arar')
-        json.dump(dict(title=f'S{i}', cfg=dict(PHIL, ageFluxMode='ratio_R_std', rStd=rstd,
-                                               rStdErrPct=0.02 + 0.01 * i, stepSigma=1),
-                       steps=st), open(f, 'w', encoding='utf-8'))
+        cfg = (dict(PHIL, ageFluxMode='ratio_R_std', rStd=rstd, rStdErrPct=0.02 + 0.01 * i,
+                    stepSigma=1) if i < 2 else
+               dict(PHIL, ageFluxMode='ratio_R_FCs', rfcsErrPct=0.038, stepSigma=1))
+        json.dump(dict(title=f'S{i}', cfg=cfg, steps=st), open(f, 'w', encoding='utf-8'))
         s = a.samples[0] if i == 0 else a.add_sample(pp.Sample(f'S{i}', pp._PALETTE[i]))
         a._load_docs(s, [pp.parse_arar(f)])
     a.samples[2].manual[1] = 'out'
+    a.samples[2].j_cfg['rfcsErrPct'] = 0.038      # as set in its sample box
     path = os.path.join(d, 'three.arprob')
     old_save, old_open = pp.dfold.get_save_file_name, pp.dfold.get_open_file_names
     pp.dfold.get_save_file_name = lambda *a_, **k: (path, '')
@@ -595,8 +646,8 @@ def test_arprob_as_sample():
             QMessageBox.question = old_q
         if answer == QMessageBox.Yes:
             assert [x.name for x in b.samples] == ['S0', 'S1', 'S2']
-            for x, ref in zip(b.samples, ages):
-                for u, v in zip(x.ages, ref):
+            for x, want in zip(b.samples, ages):
+                for u, v in zip(x.ages, want):
                     assert abs(u - v) <= 1e-12 * abs(v), (u, v)
             assert b.samples[2].manual[1] == 'out'
             assert b.samples[1].j_cfg['rStd'] == 5.72
@@ -605,8 +656,11 @@ def test_arprob_as_sample():
             for u, v in zip(b.samples[0].ages, sum(ages, [])):
                 assert abs(u - v) <= 1e-9 * abs(v), (u, v)
             assert b.samples[0].manual[9] == 'out'
+            # the R/FCs points keep their own J-equivalent error
+            assert abs(b.samples[0].pt_jfrac[-1] - 0.00038) < 1e-12, b.samples[0].pt_jfrac
     pp.dfold.get_save_file_name, pp.dfold.get_open_file_names = old_save, old_open
-    ok('Yes: one sample each, as saved; No: all points in one sample, ages unchanged')
+    ok('Yes: one sample each, as saved; No: all points in one sample, ages unchanged, '
+       'also for R relative to FCs')
 
 
 def test_wendt_carl_threshold():
@@ -812,10 +866,10 @@ def test_age_distribution_data_box():
     win.input_sigma = 2
     p.data.setPlainText('55.0\t0.2\n56.0\t0.2\n55.5\t0.2')
     p._apply_paste()
-    close_abs(float(p.s.unc_2s[0]), 0.1, 1e-15, 'pasted at 2σ, stored at 1σ')
+    close_abs(float(p.s.unc_1s[0]), 0.1, 1e-15, 'pasted at 2σ, stored at 1σ')
     p.data.setPlainText(p.data.toPlainText().replace('56.0', '56.1'))
     p._apply_paste()
-    assert np.allclose(p.s.unc_2s, 0.1) and abs(p.s.ages[1] - 56.1) < 1e-12, p.s.unc_2s
+    assert np.allclose(p.s.unc_1s, 0.1) and abs(p.s.ages[1] - 56.1) < 1e-12, p.s.unc_1s
     ok('an edit of one line at σ-in 2σ leaves every error at 0.1')
     path = synth.write_arar_files(tempfile.mkdtemp())[0]
     s2 = win.add_sample()
@@ -873,6 +927,18 @@ def test_age_distribution_normalised():
     assert sum(l.lstrip().startswith('Pooled') for l in labels) == 1, labels
     assert labels[-1].lstrip().startswith('Pooled'), labels
     assert 'n=22/22' in labels[-1], labels[-1]          # included / all analyses
+    # σ of the ages and of the error bars in the heading, as in Plateau & isochron
+    assert legs[0].get_title().get_text() == ('Weighted mean ± 2σ (analytical / internal / '
+                                              'external)\nError bars ± 1σ')
+    # the export sets its own σ for the ages and the error bars
+    spec['options'].update(age_sig='1', bar_sig='2')
+    fig = Figure(figsize=(6, 6))
+    win._export_render(fig, spec)
+    lg = [a.get_legend() for a in fig.axes if a.get_legend() is not None][0]
+    assert lg.get_title().get_text() == ('Weighted mean ± 1σ (analytical / internal / '
+                                         'external)\nError bars ± 2σ')
+    assert (win.age_sigma, win.display_sigma) == (2, 1), 'the window keeps its own'
+    spec['options'].update(age_sig='window', bar_sig='window')
     # in two columns the pooled entry, alone in its column, is at mid height
     spec['legend_cols'] = 2
     fig = Figure(figsize=(6, 6))
@@ -1005,6 +1071,84 @@ def test_plateau_calibration_dialog():
     am.reload_standards()
 
 
+def test_plateau_paste_calibration():
+    print('Plateau & isochron, pasted data: Calibration… in the column dialog uses routes:')
+    lam = am.LAMBDA_DEFAULT
+    J0, R = 0.0027, [11.30, 11.31, 11.29, 11.30, 11.32, 11.30]
+    t0 = [math.log1p(J0 * r) / lam / 1e6 for r in R]
+    df = pd.DataFrame({'Step': list('ABCDEF'), 'Age (Ma)': t0, 'Err 1s': [0.02] * 6,
+                       'Cum %39Ar': [10, 30, 50, 70, 90, 100], '40/39 ratio': R, 'J': [J0] * 6})
+
+    def paste(monitor=None, compute=True):
+        def run_map(dlg):
+            assert dlg._cb_compute_from_r is not None
+            dlg._cb_compute_from_r.setChecked(compute)
+            if monitor:
+                pl._CalibrationDialog.exec_ = lambda d: (d._mon_cb.setCurrentText(monitor),
+                                                         QDialog.Accepted)[1]
+                dlg._open_recalc()
+                assert monitor in dlg._lbl_recalc.text()
+            return QDialog.Accepted
+        pl.ColumnMappingDialog.exec_ = run_map
+        w = pl.PlateauWindow()
+        w._process_df(df, 'clipboard')
+        return w
+
+    w = paste()
+    assert w.cfg['ageFluxMode'] == 'ratio_J' and 'Phillips' in w._lbl_route.text()
+    close(am.cfg_J(w.cfg)[0], J0, 1e-12, 'no recalculation: the pasted J')
+    close(w.steps_c[0]['age'], t0[0], 1e-9, '  and the pasted age')
+    close(am.cfg_ingrowth(w.cfg) / w.cfg['rStd'], J0, 1e-12, '  R standard from that J')
+
+    w = paste('TCs')
+    assert w.cfg['monitor'] == 'TCs' and w.cfg['route']['steps'][0]['to'] == 'FCs'
+    assert 'TCs' in w._lbl_route.text() and w.cfg['ageFluxMode'] == 'ratio_J'
+    close(am.cfg_J(w.cfg)[0] / J0, 1.0112, 1e-12, 'TCs → FCs → Phillips: J × R(TCs/FCs)')
+    t1 = math.log1p(1.0112 * math.expm1(lam * t0[0] * 1e6)) / lam / 1e6
+    close(w.steps_c[0]['age'], t1, 1e-9, '  and the ages recast with it')
+    assert any(k.startswith('R(TCs/FCs)') for k, _ in am.systematic_components(t1, w.cfg))
+
+    w = paste('TCs', compute=False)
+    assert w.cfg['monitor'] == 'TCs' and w.cfg['ageFluxMode'] != 'ratio_J'
+    close(w.raw_steps[0]['age'], t1, 1e-9, 'without R mode, the stored ages recast the same way')
+
+    # ages from an older study: their constants typed under Advanced
+    def run_old(dlg):
+        def calib(d):
+            d._o_age.setText('28.02')
+            d._o_lam.setText('5.543e-10')
+            return QDialog.Accepted
+        pl._CalibrationDialog.exec_ = calib
+        dlg._cb_compute_from_r.setChecked(False)
+        dlg._open_recalc()
+        assert 'recast' in dlg._lbl_recalc.text()
+        return QDialog.Accepted
+    pl.ColumnMappingDialog.exec_ = run_old
+    w = pl.PlateauWindow()
+    w._process_df(df, 'clipboard')
+    ing1, ing2 = math.expm1(5.543e-10 * 28.02e6), am.monitor_ingrowth(w.cfg)
+    t2 = math.log1p(J0 * ing2 / ing1 * R[0]) / lam / 1e6      # from the pasted R and J
+    close(w.raw_steps[0]['age'], t2, 1e-9, 'older study (28.02 Ma, S&J λ) to Phillips')
+
+    # stack mode, Paste+: the same dialog; the aliquot gets the route
+    def run_stack(dlg):
+        assert dlg._cb_compute_from_r is None
+        pl._CalibrationDialog.exec_ = lambda d: (d._mon_cb.setCurrentText('TCs'), QDialog.Accepted)[1]
+        dlg._open_recalc()
+        return QDialog.Accepted
+    pl.ColumnMappingDialog.exec_ = run_stack
+    pl._PasteAliquotDialog.exec_ = lambda dlg: QDialog.Accepted
+    ws = pl.PlateauWindow()
+    ws._toggle_stack_mode(True)
+    QApplication.clipboard().setText(df.to_csv(sep='\t', index=False))
+    ws._stack_paste_add()
+    sess = ws._sessions[-1]
+    assert sess['cfg']['monitor'] == 'TCs' and sess['cfg']['route']['steps'][0]['to'] == 'FCs'
+    close(sess['raw_steps'][0]['age'], t1, 1e-9, 'stack Paste+: the aliquot recast to TCs')
+    close(am.cfg_J(sess['cfg'])[0] / J0, 1.0112, 1e-12, '  with its J')
+    ok('pasted ages put on a route, with or without R mode, single and stack')
+
+
 def test_age_distribution_calibration():
     print('Age distribution, Calibration…: one bar, samples on different monitors:')
     ad = load('5_age_distribution/age_distribution.py', 'ad_cal')
@@ -1037,7 +1181,7 @@ def test_age_distribution_calibration():
     assert '2 calibrations' in win.route_lbl.text() and not win.mon_info.text()
     ok('A stays on FCs, B moves to TCs; same end calibration, so no warning')
     win.pool_on = True
-    pr = win.pool()
+    win.pool()
     ages = [a.wm()['wm'], b.wm()['wm']]
     C, labels = am.systematic_matrix(ages, [a.j_cfg, b.j_cfg])
     shared = [l for l in labels if (C[:, labels.index(l)] != 0).all()]
@@ -1161,6 +1305,7 @@ if __name__ == '__main__':
     test_age_distribution_data_box()
     test_age_distribution_normalised()
     test_plateau_calibration_dialog()
+    test_plateau_paste_calibration()
     test_age_distribution_calibration()
     test_route_survives_files()
     test_recalculator_and_converter_calibration()
