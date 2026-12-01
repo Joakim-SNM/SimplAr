@@ -1014,7 +1014,10 @@ def build_about_html(base_dir):
     """ + E(r'\bar{t} = \frac{\sum w_{i} t_{i}}{\sum w_{i}}, \quad \mathrm{MSWD} = \frac{1}{n-1}\sum w_{i}\left(t_{i} - \bar{t}\right)^{2}, \quad w_{i} = \frac{1}{\sigma_{\mathrm{ana},i}^{2}}') + """
     <p>Outliers can be removed by NMAD, by iterative 2&sigma; rejection (the cut is
     widened by &radic;MSWD while the MSWD exceeds 1), or by clicking points. A dashed curve shows the distribution with the excluded points added
-    back.</p>
+    back. With <i>Shared NMAD</i>, the samples set to NMAD rejection are tested against
+    one median and NMAD from all of their ages together (for example one ash measured
+    in several laboratories or irradiations), each with its own k; every sample keeps
+    its own J and weighted mean.</p>
 
     <h3>Pooling samples</h3>
     <p>The sample ages are combined with the methods of Section&nbsp;4. The covariance

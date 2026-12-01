@@ -171,6 +171,16 @@ def _flux_J(cfg):
     return cfg_J(cfg)[0]
 
 
+def _merge_J(cfg):
+    """The factor K in e^{λt} − 1 = K·R for a flux config: J for R = ⁴⁰Ar*/³⁹Ar_K,
+    (e^{λ t_FCs} − 1)·R_M/FCs for R relative to FCs (Storey-style data), or None
+    for imported ages.  Puts R of either kind on one sample's J."""
+    J = _flux_J(cfg)
+    if J is None and cfg.get('ageFluxMode') == 'ratio_R_FCs':
+        J = cfg_ingrowth(cfg, cfg.get('lambdaYr', LAMBDA_DEFAULT)) * cfg_monitor(cfg)[1]
+    return J
+
+
 def _rescale_to_J(doc, J_from, J_to):
     """Put a parsed doc's R values (and their σ) on another J: R·J_from/J_to,
     the Koppers (2002) normalisation.  ln(1 + J·R)/λ is unchanged, so aliquots
@@ -254,12 +264,20 @@ def iterative_2sigma_rejection(ages, sigma_1, max_iter=50):
     return mask
 
 
-def nmad_rejection(ages, threshold=2.5):
-    med  = np.median(ages)
-    nmad = 1.4826 * np.median(np.abs(ages - med))
+def nmad_stats(ages):
+    """Median and NMAD (1.4826 × median absolute deviation) of ages."""
+    ages = np.asarray(ages, float)
+    med = np.median(ages)
+    return med, 1.4826 * np.median(np.abs(ages - med))
+
+
+def nmad_rejection(ages, threshold=2.5, stats=None):
+    """Keep the points within threshold × NMAD of the median.  stats =
+    (median, NMAD) taken from a larger set (Shared NMAD); None = from ages."""
+    med, nmad = nmad_stats(ages) if stats is None else stats
     if nmad == 0:
         return np.ones(len(ages), dtype=bool)
-    return np.abs(ages - med) <= threshold * nmad
+    return np.abs(np.asarray(ages, float) - med) <= threshold * nmad
 
 
 # ---------------------------------------------------------------------------
@@ -447,6 +465,7 @@ def _sample_from_dict(sd):
     s = Sample(sd.get('name', 'Sample'), sd.get('color', '#1f77b4'))
     s.raw_name = sd.get('raw_name')
     s.enabled = sd.get('enabled', True)
+    s.excluded = sd.get('excluded', False)
     s.is_plateau = sd.get('is_plateau', False)
     s.input_mode = sd.get('input_mode', 'age')
     s.reject = sd.get('reject', 'nmad')
@@ -760,6 +779,7 @@ class Sample:
         self.raw_name = None
         self.color = color
         self.enabled = True
+        self.excluded = False            # left out of plot, pool, reports and exports; still in Shared NMAD
         self.is_plateau = False          # True -> collapse steps to one WM point
         self.input_mode = 'age'          # 'age' | 'ratio'
         self.j_cfg = _default_j_cfg()
@@ -779,6 +799,7 @@ class Sample:
         self.auto_mask = np.array([], bool)
         self.reject = 'nmad'             # 'nmad'|'2sigma'|'none'
         self.nmad_thresh = 2.5           # NMAD multiplier for outlier rejection
+        self.shared_nmad = None          # (median, NMAD) of all NMAD samples (Shared NMAD), else None
         self.in_sigma = 1                # how this sample's entered uncertainty is read (1 or 2 sigma); converter writes raw 1-sigma
         self._from_file = False          # True for .arar loads (already scaled to 1-sigma)
         self.irradiation = None          # identity for disk-flux matching
@@ -811,12 +832,19 @@ class Sample:
         if n == 0:
             self.auto_mask = np.array([], bool)
             return
-        if self.reject == 'none' or n < 3:
+        shared = self.shared_nmad if self.reject == 'nmad' else None
+        if self.reject == 'none' or (n < 3 and shared is None):
             self.auto_mask = np.ones(n, bool)
         elif self.reject == '2sigma':
             self.auto_mask = iterative_2sigma_rejection(self.ages, self.unc_1s)
         else:
-            self.auto_mask = nmad_rejection(self.ages, self.nmad_thresh)
+            self.auto_mask = nmad_rejection(self.ages, self.nmad_thresh, shared)
+
+    def reject_label(self):
+        """The rejection rule as the reports and exports name it."""
+        if self.reject == 'nmad' and self.shared_nmad is not None:
+            return 'nmad (shared)'
+        return self.reject
 
     def mask(self):
         n = len(self.ages)
@@ -1037,6 +1065,15 @@ class SamplePanel(QFrame):
         self.name = QLineEdit(self.s.name)
         self.name.textChanged.connect(self._on_name)
         hdr.addWidget(self.name, 1)
+        self.cb_ex = QCheckBox('Exclude')
+        self.cb_ex.setChecked(self.s.excluded)
+        self.cb_ex.setToolTip(
+            'Leave this sample out of the plot, the pool, the reports and the\n'
+            'exports. With Shared NMAD on, its ages still count in the shared\n'
+            'median and NMAD, so the other samples keep the same rejection.\n'
+            'Use it to export one sample of a group.')
+        self.cb_ex.toggled.connect(self._on_exclude)
+        hdr.addWidget(self.cb_ex)
         rm = QPushButton('✕')
         rm.setFixedWidth(24)
         rm.setToolTip('Remove sample')
@@ -1206,6 +1243,10 @@ class SamplePanel(QFrame):
 
     def _on_enable(self, on):
         self.s.enabled = on
+        self.app.redraw()
+
+    def _on_exclude(self, on):
+        self.s.excluded = bool(on)
         self.app.redraw()
 
     def _on_name(self, t):
@@ -1727,6 +1768,8 @@ class ProbabilityWindow(QMainWindow):
         self.pool_on = False
         self.same_fcs = True   # every sample is on the calibration bar's FCs age
         self.corr_j = False
+        self.shared_nmad = False      # NMAD rejection on all NMAD samples' ages together
+        self._shared_stats = None     # ((median, NMAD), n analyses, n samples) while it applies
         self._disk_flux = {}   # (irradiation, disk_id) -> {hole_id: idx, 'J','J_sigma','J_corr'}
         self._preferred_flux = None   # (irr, disk) the user most recently loaded/chose; wins ties
         self._pool_report = ''
@@ -1859,6 +1902,15 @@ class ProbabilityWindow(QMainWindow):
         self.cb_corr.setToolTip('Treat every sample as sharing one irradiation position '
                                 '(J fully correlated). Off = group by J-flux key.')
         self.cb_corr.toggled.connect(self._on_corr)
+        self.cb_shared = QCheckBox('Shared NMAD')
+        self.cb_shared.setToolTip(
+            'NMAD rejection on all samples together: the samples set to NMAD test\n'
+            'their analyses against one median and NMAD taken from all of their ages\n'
+            '(e.g. one ash measured in several labs or irradiations), each with its\n'
+            'own k (thr). Plateau samples keep their own rejection.\n'
+            'Only which analyses are rejected changes: each sample keeps its own J,\n'
+            'and the weighted means and the pool are computed as before.')
+        self.cb_shared.toggled.connect(self._on_shared)
         self.sig_sel = QComboBox()
         self.sig_sel.addItems(['1σ', '2σ'])
         self.sig_sel.setCurrentIndex(self.display_sigma - 1)
@@ -1917,6 +1969,8 @@ class ProbabilityWindow(QMainWindow):
         row2.addWidget(self.method_sel)
         row2.addSpacing(10)
         row2.addWidget(self.cb_corr)
+        row2.addSpacing(10)
+        row2.addWidget(self.cb_shared)
         row2.addSpacing(10)
         right.addLayout(row2)
 
@@ -2450,9 +2504,9 @@ class ProbabilityWindow(QMainWindow):
         name replaces the joined file names."""
         # The merged sample uses the first file's calibration; files from other
         # irradiation positions keep their own ages via their own J.
-        J_ref = _flux_J(docs[0]['j_cfg'])
+        J_ref = _merge_J(docs[0]['j_cfg'])
         for d in docs[1:]:
-            _rescale_to_J(d, _flux_J(d['j_cfg']), J_ref)
+            _rescale_to_J(d, _merge_J(d['j_cfg']), J_ref)
         names, all_ages, all_uncs, all_rv, all_ru, all_man = [], [], [], [], [], []
         all_kca, all_kca_e, all_ar40, all_labels, all_run_ids = [], [], [], [], []
         all_metas, all_consts = [], {}
@@ -2803,6 +2857,36 @@ class ProbabilityWindow(QMainWindow):
         self.corr_j = on
         self.redraw()
 
+    def _on_shared(self, on):
+        self.shared_nmad = bool(on)
+        self.redraw()
+
+    def _apply_shared_nmad(self):
+        """Shared NMAD: the enabled, non-plateau samples set to NMAD rejection
+        test their analyses against one median and NMAD of all their ages
+        together, each with its own k.  Only the rejection changes; ages, J and
+        the weighted means stay per sample.  Off, or fewer than two such
+        samples: every sample uses its own median and NMAD."""
+        group = []
+        if self.shared_nmad:
+            group = [s for s in self.samples if s.enabled and len(s.ages) > 0
+                     and s.reject == 'nmad' and not s.is_plateau]
+        stats = None
+        if len(group) > 1:
+            med, nmad = nmad_stats(np.concatenate([s.ages for s in group]))
+            stats = (float(med), float(nmad))
+        self._shared_stats = (None if stats is None else
+                              (stats, sum(len(s.ages) for s in group), len(group)))
+        for i, s in enumerate(self.samples):
+            new = stats if any(s is g for g in group) else None
+            if new is None and s.shared_nmad is None:
+                continue
+            old = np.array(s.auto_mask, bool)
+            s.shared_nmad = new
+            s.compute_auto()
+            if i < len(self.panels) and not np.array_equal(old, s.auto_mask):
+                self.panels[i].refresh_info()
+
     # --- axis / scale controls ---------------------------------------------
     def _apply_axes(self):
         def fv(le):
@@ -3132,8 +3216,8 @@ class ProbabilityWindow(QMainWindow):
         return f'{R:.6g}' if R else '—'
 
     def _active(self):
-        return [s for s in self.samples if s.enabled and len(s.ages) > 0
-                and s.mask().sum() > 0]
+        return [s for s in self.samples if s.enabled and not s.excluded
+                and len(s.ages) > 0 and s.mask().sum() > 0]
 
     def _show_error_breakdown(self):
         """Pie chart of where the reported age uncertainty comes from."""
@@ -3230,6 +3314,7 @@ class ProbabilityWindow(QMainWindow):
     def redraw(self):
         if hasattr(self, 'calib_sel'):
             self._sync_calib_bar()
+        self._apply_shared_nmad()
         self.ax.clear()
         self._click_pts = []
         act = self._active_all()        # active = enabled with data (incl. fully-excluded)
@@ -4201,6 +4286,10 @@ class ProbabilityWindow(QMainWindow):
              f"  ±{ds}σ external   = {r['sigma_ext']*ds:.5f} Ma   (+ calibration)",
              f"  MSWD = {r['mswd']:.3f}   p = {r.get('prob', float('nan')):.3f}"
              f"   ({mswd_classify(r['mswd'], int(m.sum())) or '-'})"]
+        if s.shared_nmad is not None:
+            med, nmad = s.shared_nmad
+            L.append(f"  Shared NMAD: |age − {med:.4f}| > {s.nmad_thresh:g} × {nmad:.4f} Ma"
+                     f" rejected (median and NMAD of all NMAD samples)")
         if 'overdispersion' in r or r.get('overdispersed'):
             if 'overdispersion' in r:        # Vermeesch ML random-effects
                 L.append(f"  ML random-effects ω = "
@@ -4226,7 +4315,8 @@ class ProbabilityWindow(QMainWindow):
 
     def _active_all(self):
         """Enabled samples that have data (including ones with all points excluded)."""
-        return [s for s in self.samples if s.enabled and len(s.ages) > 0]
+        return [s for s in self.samples if s.enabled and not s.excluded
+                and len(s.ages) > 0]
 
     def _position_groups(self, act):
         """The samples' J position groups as the pool actually treats them:
@@ -4305,6 +4395,38 @@ class ProbabilityWindow(QMainWindow):
             L.append(f"    overdispersion  ω = ± {zeta:.4f} Ma{tail}")
         elif pr['overdispersed']:            # √MSWD scaling
             L.append(f"    overdispersed → analytical × √MSWD = {pr['mswd_scale']:.3f}")
+
+        # ── each sample's own weighted mean ─────────────────────────────────
+        rows = []
+        for s in act:
+            r = s.wm()
+            if r is None:
+                continue
+            m = s.mask()
+            if 'overdispersion' in r:
+                od = f"   ω = {r['overdispersion']*ds:.4f}"
+            elif r.get('overdispersed'):
+                od = f"   ×√MSWD {r['mswd_scale']:.2f}"
+            else:
+                od = ''
+            rows.append((s.name + (' (plateau)' if s.is_plateau else ''),
+                         f"{r['wm']:.4f} ± {r['sigma_ana']*ds:.4f}/{r['sigma_int']*ds:.4f}"
+                         f"/{r['sigma_ext']*ds:.4f}",
+                         f"MSWD = {r['mswd']:.2f}   p = {r.get('prob', float('nan')):.2f}"
+                         f"   n = {int(m.sum())}/{len(s.ages)}{od}"))
+        if rows:
+            w = max(len(a) for a, _, _ in rows)
+            L += ['', f"  Samples ({ds}σ, analytical / internal / external, Ma)"]
+            L += [f"    {a:<{w}}  {b}   {c}" for a, b, c in rows]
+
+        if self._shared_stats is not None:
+            (med, nmad), n_all, n_s = self._shared_stats
+            L += ['', f"  Shared NMAD rejection: median {med:.4f} Ma, NMAD {nmad:.4f} Ma"
+                      f" from {n_all} analyses in {n_s} samples"]
+            for s in act:
+                if s.shared_nmad is not None and len(s.auto_mask) == len(s.ages):
+                    L.append(f"      {s.name}:  k = {s.nmad_thresh:g},  "
+                             f"{int((~s.auto_mask).sum())} of {len(s.ages)} rejected")
 
         # ── J position groups, as the pool's ρ has them ──────────────────────
         L += ['', '  J position groups' + ('  (Force corr. J: all ρ = 1)' if self.corr_j else '')]
@@ -4391,6 +4513,7 @@ class ProbabilityWindow(QMainWindow):
             pool_on=self.pool_on,
             same_fcs=self.same_fcs,
             corr_j=self.corr_j,
+            shared_nmad=self.shared_nmad,
             stat_method=_STAT_METHOD,
             xlim_mode=self.xlim_mode,
             x_lo=self.x_lo,
@@ -4402,7 +4525,7 @@ class ProbabilityWindow(QMainWindow):
             disk_flux=disk_flux_list,
             mixture=self._mix_settings(),
             samples=[dict(
-                name=s.name, raw_name=s.raw_name, color=s.color, enabled=s.enabled,
+                name=s.name, raw_name=s.raw_name, color=s.color, enabled=s.enabled, excluded=s.excluded,
                 is_plateau=s.is_plateau,
                 input_mode=s.input_mode, reject=s.reject, j_cfg=s.j_cfg,
                 from_file=s._from_file, nmad_thresh=s.nmad_thresh,
@@ -4451,6 +4574,7 @@ class ProbabilityWindow(QMainWindow):
         self.input_sigma = data.get('input_sigma', 1)
         self.same_fcs = data.get('same_fcs', True)
         self.corr_j = data.get('corr_j', False)
+        self.shared_nmad = data.get('shared_nmad', False)
         self.pool_on = data.get('pool_on', False)
 
         global _STAT_METHOD
@@ -4476,6 +4600,9 @@ class ProbabilityWindow(QMainWindow):
             self._apply_flux_to_samples()
 
         self.cb_corr.setChecked(self.corr_j)
+        self.cb_shared.blockSignals(True)
+        self.cb_shared.setChecked(self.shared_nmad)
+        self.cb_shared.blockSignals(False)
         self.sig_sel.setCurrentIndex(self.display_sigma - 1)
         self.age_sig_sel.setCurrentIndex(self.age_sigma - 1)
         self.in_sig_sel.setCurrentIndex(0 if self.input_sigma == 1 else 1)
@@ -4770,7 +4897,7 @@ class ProbabilityWindow(QMainWindow):
             elif man == 'out':
                 status = 'forced-out'
             else:
-                status = 'auto-in' if auto[i] else f'auto-out ({s.reject})'
+                status = 'auto-in' if auto[i] else f'auto-out ({s.reject_label()})'
             age_i = s.ages[i]
             sig1_ana = _sana_all[i]
             sig1_int = _sint_all[i]
@@ -4861,7 +4988,7 @@ class ProbabilityWindow(QMainWindow):
             # ---- constants: one box for the whole export ----------------------
             _raw_items, _entries = [], []
             for s in self.samples:
-                if len(s.ages) == 0:
+                if len(s.ages) == 0 or s.excluded:
                     continue
                 _ms = (list(s.metas) if len(s.metas) == len(s.ages)
                        else [export.step_meta({}) for _ in s.ages])
@@ -4879,7 +5006,7 @@ class ProbabilityWindow(QMainWindow):
             w.writerow(['POINT DATA'])
             w.writerow(self._POINT_HEADER)
             for s in self.samples:
-                if len(s.ages) == 0:
+                if len(s.ages) == 0 or s.excluded:
                     continue
                 for row in self._point_rows(s):
                     w.writerow(row)
@@ -4898,7 +5025,7 @@ class ProbabilityWindow(QMainWindow):
                         'FC age (Ma)', '±1σ FC age (Ma)', 'FC err type',
                         'σ in', 'Paste tier', 'J calibration'])
             for s in self.samples:
-                r = s.wm()
+                r = None if s.excluded else s.wm()
                 if r is None:
                     continue
                 c = s.j_cfg
@@ -4936,7 +5063,7 @@ class ProbabilityWindow(QMainWindow):
                     _rr_str, _rra_str, _rri_str, _rre_str,
                     f"{r['mswd']:.4f}",
                     f"{r.get('prob', float('nan')):.4f}",
-                    s.reject, s.nmad_thresh, _JMODE_DISPLAY.get(mode, mode),
+                    s.reject_label(), s.nmad_thresh, _JMODE_DISPLAY.get(mode, mode),
                     j_val, j_err, j_pct,
                     r_val, r_err, r_pct,
                     c.get('stdAgeMa', ''), c.get('stdAgeErrMa', ''),
