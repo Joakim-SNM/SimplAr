@@ -29,7 +29,7 @@ from scipy.stats import chi2 as _chi2, t as _t
 
 # The release, as in CITATION.cff (tests/test_tools.py checks they agree), and
 # the Zenodo concept DOI, which resolves to the newest release.
-SIMPLAR_VERSION = '1.0.0'
+SIMPLAR_VERSION = '1.1.0'
 SIMPLAR_DOI = '10.5281/zenodo.24591894'
 
 

@@ -109,7 +109,7 @@ All tools refer back a the standards library and they are defined by whether the
 If you use SimplAr, please cite it:
 
 > Hansen, J. G. (2026). SimplAr: desktop tools for ⁴⁰Ar/³⁹Ar geochronology
-> (Version 1.0.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24591894
+> (Version 1.1.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24591894
 
 Give the version you used; the launcher shows it under the SimplAr heading, and the
 **About** window and the Notes sheet of every XLSX export give the full reference.
