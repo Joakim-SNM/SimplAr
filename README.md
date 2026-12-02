@@ -1,5 +1,7 @@
 # SimplAr
 
+[![tests](https://github.com/Joakim-SNM/SimplAr/actions/workflows/tests.yml/badge.svg)](https://github.com/Joakim-SNM/SimplAr/actions/workflows/tests.yml) [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24591894.svg)](https://doi.org/10.5281/zenodo.24591894)
+
 For the weary ⁴⁰Ar/³⁹Ar geochronologist who wants to extract some nice ages and mess around with different calibrations, and still have time to produce even more sweet data!
 If your data is from a mass spectrometer, run it past SimplAr. Create plateaus, isochrons, PDPs, mixture modelling, stack aliquots, combine experiments (maybe some incremental heating and fusion ages?), calibrate your standards through astronomical or joint determination pathways. Create J-vales in 2D or 3D and use the flux covariance for your ages, or recalculate ages on different calibrations. 
 From reducing your flux monitor data to a final image and dataset export, this fully independent software lets you take data from any mass spec and process it in bulk. 
@@ -89,25 +91,20 @@ The launcher shows the data folder and can open it or point the tools at another
 
 ## Tests
 
-    python tests/run_all.py
+The tests compare the tools with published values and with the equations coded a
+second time, independently of the tools. They also check that the tools agree with
+each other and read back what they save. They use made-up data. On GitHub they run on
+Windows, macOS and Linux for every change (the badge at the top). To run them on your
+own computer, from the SimplAr folder (after SimplAr has started once, so its packages
+are installed):
 
-runs every test (the windows open off-screen): calibrations and external errors
-(`test_calibration.py`), the combination statistics and mixture models
-(`test_statistics.py`), Flux monitors and Flux regression (`test_flux.py`), the figure
-exports (`test_figures.py`), and the tools opening, saving and agreeing with each other
-(`test_tools.py`), and calibration routes checked independently of the route code (`test_routes.py`). The tests use made-up data
-(`tests/synthetic_data.py`) and check the tools against published values and against implementations
-written separately from the published equations (`tests/reference_framework.py`).
-On GitHub they run on Windows, macOS and Linux for every push
-(`.github/workflows/tests.yml`).
+    python tests/run_all.py
 
 ## Calibration
 
 All tools refer back a the standards library and they are defined by whether they are  determined by 40K, joint determination or astronomical calibration. If your external errors are usually high because of the decay constant, condider these options. All calculations happen at the 1σ level. 
 
 ## Citing
-
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24591894.svg)](https://doi.org/10.5281/zenodo.24591894)
 
 If you use SimplAr, please cite it:
 

@@ -3,6 +3,16 @@
     python tests/run_all.py
 
 Exits with 1 if any test fails.  The GUI tests run off-screen.
+
+  test_calibration.py   calibrations, routes and external errors
+  test_routes.py        calibration routes, checked independently of the route code
+  test_statistics.py    combination statistics and mixture models
+  test_shared_nmad.py   outlier rejection with one NMAD over several samples
+  test_flux.py          Flux monitors and Flux regression
+  test_figures.py       the figure exports
+  test_tools.py         the tools opening, saving and agreeing with each other
+  synthetic_data.py     the made-up data the tests use
+  reference_framework.py  the published equations written out independently
 """
 import glob
 import os
