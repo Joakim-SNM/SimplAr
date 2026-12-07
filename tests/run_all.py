@@ -16,6 +16,7 @@ Exits with 1 if any test fails.  The GUI tests run off-screen.
 """
 import glob
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,18 @@ _tmp = tempfile.mkdtemp()
 env = dict(os.environ, QT_QPA_PLATFORM='offscreen', MPLBACKEND='Agg',
            SIMPLAR_DATA_DIR=_tmp, PYTHONIOENCODING='utf-8',
            SIMPLAR_STANDARDS_FILE=os.path.join(_tmp, 'standards.json'))
+# Qt and matplotlib objects freed at the end of a test can make Python report
+# "Exception ignored ... no attribute '_alive'" from weakref callbacks. It is
+# harmless, but it fills the output and would push the real error out of view.
+_NOISE = re.compile(r"Exception ignored in: <function WeakMethod[^\n]*\n"
+                    r"Traceback \(most recent call last\):\n(?:[ \t].*\n)*?"
+                    r"AttributeError: 'NoneType' object has no attribute '_alive'\n?")
+
+
+def _tail(text, n=6000):
+    return _NOISE.sub('', text)[-n:]
+
+
 failed = []
 for path in sorted(glob.glob(os.path.join(HERE, 'test_*.py'))):
     name = os.path.basename(path)
@@ -36,6 +49,6 @@ for path in sorted(glob.glob(os.path.join(HERE, 'test_*.py'))):
     print(f"{'passed' if r.returncode == 0 else 'FAILED'}  {name}")
     if r.returncode != 0:
         failed.append(name)
-        print(r.stdout[-3000:], r.stderr[-3000:], sep='\n')
+        print(_tail(r.stdout), _tail(r.stderr), sep='\n')
 print(f"\n{len(failed)} failed" if failed else "\nall tests passed")
 sys.exit(1 if failed else 0)

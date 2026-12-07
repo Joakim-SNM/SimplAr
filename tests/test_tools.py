@@ -881,7 +881,9 @@ def test_age_distribution_data_box():
     ad.QColorDialog.getColor = staticmethod(lambda *a, **k: QColor('#123456'))
     p._pick_color()
     assert p.s.color == '#123456' and '#123456' in p.sw.styleSheet(), p.s.color
-    assert [ad.QColorDialog.customColor((k % 8) * 2 + k // 8).name() for k in range(10)] == ad._PALETTE
+    if sys.platform != 'darwin':     # macOS uses its own colour panel, without these
+        assert [ad.QColorDialog.customColor((k % 8) * 2 + k // 8).name()
+                for k in range(10)] == ad._PALETTE
     ok('clicking the swatch sets the sample colour')
 
 
