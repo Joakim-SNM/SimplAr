@@ -73,11 +73,17 @@ import data_folders as dfold
 def _use_figure_font():
     """One typeface in every figure, on screen and exported: Arial (what
     journals ask for), else Helvetica.  DejaVu Sans, matplotlib's own font,
-    follows as fallback for any character those lack and stands in where
-    neither is installed."""
+    follows as fallback for any character that one lacks and stands in where
+    neither is installed.  Only one of the two goes before DejaVu Sans, and
+    only from a .ttf or .otf file: macOS has Helvetica as a .ttc collection,
+    and with it in the list a character missing from Arial (⁶ in ³⁶Ar) was
+    looked up there and stopped the drawing with "failed to load glyph"."""
     from matplotlib import font_manager
-    have = {f.name for f in font_manager.fontManager.ttflist}
-    first = [n for n in ('Arial', 'Helvetica') if n in have]
+    files = {}
+    for f in font_manager.fontManager.ttflist:
+        files.setdefault(f.name, []).append(f.fname.lower())
+    first = [n for n in ('Arial', 'Helvetica')
+             if any(x.endswith(('.ttf', '.otf')) for x in files.get(n, []))][:1]
     matplotlib.rcParams['font.family'] = first + ['DejaVu Sans']
 
 
