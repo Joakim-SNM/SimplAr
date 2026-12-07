@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Age distribution: probability density plots, pooled ages and mixture models
+Age distribution: probability density plots, combined ages and mixture models
 for many ⁴⁰Ar/³⁹Ar ages.
 
   * one or many samples, each pasted, loaded (.arar/.ararpt) or imported (.xlsx/.csv);
   * input as ages (Ma) or as 40Ar*/39ArK ratios, converted with a J calibration
     per sample;
-  * a summed-Gaussian probability density per sample, and a pooled curve;
+  * a summed-Gaussian probability density per sample, and a combined curve;
   * pooling on the covariance of Vermeesch (2015): samples from one irradiation
     position share their J uncertainty, which then does not average down, and
     samples on one calibration share the FCs age and λ terms;
@@ -91,6 +91,9 @@ import data_folders as dfold
 _PALETTE = ['#1f77b4', '#d62728', '#2ca02c', '#9467bd', '#ff7f0e',
             '#17becf', '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22']
 _POOL_COLOR = '#000000'
+# a gap under zero, so the curves' tails and the lowest analysis keep off the frame
+_FLOOR_GAP = 0.03
+_POOL_DASH = (0, (3, 1.6))     # the combined curve, dashed (export switch 'Combined curve dashed')
 
 # Mapping between internal ageFluxMode keys and UI display labels.
 # Internal keys are used everywhere in logic/storage; display labels only in the combo box.
@@ -1054,8 +1057,13 @@ class SamplePanel(QFrame):
         self.sw = QPushButton()
         self.sw.setFixedSize(16, 16)
         self.sw.setCursor(Qt.PointingHandCursor)
-        self.sw.setToolTip('Click to change the colour')
+        self.sw.setToolTip('Click to change the colour (on a Mac, the magnifier in the\n'
+                           'colour panel takes one from anywhere on the screen).\n'
+                           'Right-click: the Okabe & Ito and SimplAr colours, or a typed code.')
         self.sw.clicked.connect(self._pick_color)
+        self.sw.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.sw.customContextMenuRequested.connect(
+            lambda pos: export.colour_menu(self.sw, pos, self._set_color, self.s.color))
         self._show_color()
         hdr.addWidget(self.sw)
         self.cb = QCheckBox()
@@ -1068,7 +1076,7 @@ class SamplePanel(QFrame):
         self.cb_ex = QCheckBox('Exclude')
         self.cb_ex.setChecked(self.s.excluded)
         self.cb_ex.setToolTip(
-            'Leave this sample out of the plot, the pool, the reports and the\n'
+            'Leave this sample out of the plot, the combined age, the reports and the\n'
             'exports. With Shared NMAD on, its ages still count in the shared\n'
             'median and NMAD, so the other samples keep the same rejection.\n'
             'Use it to export one sample of a group.')
@@ -1106,7 +1114,7 @@ class SamplePanel(QFrame):
         self.cb_plateau.setChecked(self.s.is_plateau)
         self.cb_plateau.setToolTip(
             'Combine this sample’s analyses into one weighted-mean age, drawn as a\n'
-            'square, that enters the pool and the density curve as one point. Tick it\n'
+            'square, that enters the combined age and the density curve as one point. Tick it\n'
             'when the analyses are the heating steps of one experiment, which share J;\n'
             'leave it off for independent fusions, where each analysis counts on its\n'
             'own. The mean carries the internal error (SEM × √MSWD when the steps are\n'
@@ -1227,16 +1235,16 @@ class SamplePanel(QFrame):
                               'border:1px solid #999; border-radius:3px; }')
 
     def _pick_color(self):
-        from PyQt5.QtGui import QColor
-        # the default sample colours as custom colours, in the order new
-        # samples get them; Qt fills the custom grid column by column
-        for k, col in enumerate(_PALETTE):
-            QColorDialog.setCustomColor((k % 8) * 2 + k // 8, QColor(col))
-        c = QColorDialog.getColor(QColor(self.s.color), self, 'Sample colour',
-                                  QColorDialog.DontUseNativeDialog)
-        if not c.isValid():
-            return
-        self.s.color = c.name()
+        # Qt's chooser (not on macOS) gets the default sample colours as custom
+        # colours, in the order new samples get them, then the Okabe-Ito
+        # colour-blind-safe colours in the last six places
+        c = export.choose_colour(self, self.s.color, 'Sample colour',
+                                 custom=_PALETTE + export.CHOOSER_COLOURS[10:])
+        if c:
+            self._set_color(c)
+
+    def _set_color(self, c):
+        self.s.color = c
         self._show_color()
         self.populate_runlist()
         self.app.redraw()
@@ -1847,7 +1855,7 @@ class ProbabilityWindow(QMainWindow):
             'with the analyses as a rug along the base, for comparing shapes.\n'
             'Probability: each curve peaks at the p-value of its MSWD × 100 '
             '(p = 0.88 peaks at 88, p = 0.05 hardly rises).\n'
-            'Normalised: every curve, the pooled one included, peaks at 100 %, with '
+            'Normalised: every curve, the combined one included, peaks at 100 %, with '
             'the analyses of each sample spread by rank from 0 to 100 %, so data '
             'sets of different size and precision can be compared.')
         self.ymode_sel.currentIndexChanged.connect(self._on_ymode)
@@ -1883,7 +1891,7 @@ class ProbabilityWindow(QMainWindow):
         add = QPushButton('+ Add sample')
         add.clicked.connect(lambda: (self.add_sample(), self.redraw()))
         bar.addWidget(add)
-        self.pool_btn = QPushButton('Pool: off')
+        self.pool_btn = QPushButton('Combine: off')
         self.pool_btn.setCheckable(True)
         self.pool_btn.toggled.connect(self._on_pool)
         bar.addWidget(self.pool_btn)
@@ -1909,7 +1917,7 @@ class ProbabilityWindow(QMainWindow):
             '(e.g. one ash measured in several labs or irradiations), each with its\n'
             'own k (thr). Plateau samples keep their own rejection.\n'
             'Only which analyses are rejected changes: each sample keeps its own J,\n'
-            'and the weighted means and the pool are computed as before.')
+            'and the weighted means and the combined age are computed as before.')
         self.cb_shared.toggled.connect(self._on_shared)
         self.sig_sel = QComboBox()
         self.sig_sel.addItems(['1σ', '2σ'])
@@ -2273,7 +2281,7 @@ class ProbabilityWindow(QMainWindow):
             self.route_lbl.setText(f'{len(set(lines))} calibrations (hover for each sample){full}')
             self.route_lbl.setToolTip('\n'.join(f'{n}: {l}' for (n, _), l in zip(rs, lines)))
         ends = {(str(r.get('calibration')), str(r.get('lambda'))) for _, r in rs}
-        note = ('The samples end on different calibrations; a pooled age mixes them. '
+        note = ('The samples end on different calibrations; a combined age mixes them. '
                 'Calibration… can put them on one.' if len(ends) > 1 else '')
         txt = '\n'.join(t for t in [note] + list(getattr(self, '_calib_notes', []) or []) if t)
         self.mon_info.setWordWrap(True)
@@ -2399,7 +2407,7 @@ class ProbabilityWindow(QMainWindow):
                     + (f' ({n_ex} excluded in the Plateau stack)' if n_ex else '')
                     + '.\n\nLoad each aliquot as a separate sample?\n\n'
                     'Yes: one sample per aliquot, each on its own R_std / J, and '
-                    'Pool switched on to combine them. Excluded aliquots load '
+                    'Combine switched on. Excluded aliquots load '
                     'unticked.\n\n'
                     'No: the aliquots that count in the Plateau stack, in this '
                     'sample as one plateau age each, with their R values put on '
@@ -2850,7 +2858,7 @@ class ProbabilityWindow(QMainWindow):
     # --- toolbar callbacks --------------------------------------------------
     def _on_pool(self, on):
         self.pool_on = on
-        self.pool_btn.setText(f'Pool: {"on" if on else "off"}')
+        self.pool_btn.setText(f'Combine: {"on" if on else "off"}')
         self.redraw()
 
     def _on_corr(self, on):
@@ -3230,7 +3238,7 @@ class ProbabilityWindow(QMainWindow):
         if self.pool_on and len(act) > 1:
             r = self.pool()
             cfg = act[0].j_cfg
-            title = f'Pooled  ({len(act)} samples, n = {r["n"]})'
+            title = f'Combined  ({len(act)} samples, n = {r["n"]})'
         else:
             s = act[0]
             r = s.wm()
@@ -3310,6 +3318,41 @@ class ProbabilityWindow(QMainWindow):
         """Is this figure element switched on?  True unless the export dialog
         has turned it off for the figure it is currently rendering."""
         return getattr(self, '_export_show', {}).get(key, True)
+
+    def _exv(self, key, default):
+        """An export switch's value while exporting, else *default* (the window)."""
+        return getattr(self, '_export_show', {}).get(key, default)
+
+    def _curve_k(self):
+        return 0.55 if self._exv('thin', False) else 1.0
+
+    def _wm_ls(self):
+        # dashed, unless dashes already mean the pooled curve
+        return '-' if self._exv('pool_dash', False) else '--'
+
+    def _errorbar_drawer(self, ms_k):
+        """ax.errorbar for the analyses, in the export's symbol style: the
+        window's (included filled, excluded open) or included open and
+        excluded small and faint; with or without end caps."""
+        if not self._ex('points'):
+            return lambda *a, **k: None
+        caps, open_ = self._ex('caps'), self._exv('marks', 'filled') == 'open'
+        ax = self.ax
+
+        def eb(x, y, **kw):
+            if not caps:
+                kw['capsize'] = 0
+            if open_:
+                col = kw.pop('color', None) or kw.get('mec') or kw.get('ecolor')
+                if kw.get('mfc') == 'white':            # an excluded analysis
+                    kw.pop('mew', None)
+                    kw.update(mfc=col, mec='none', ecolor=col, ms=kw['ms'] * 0.4,
+                              lw=kw['lw'] * 0.8, alpha=0.4, zorder=4.5)
+                else:
+                    kw.update(mfc='white', mec=col, mew=0.8 * ms_k, ecolor=col,
+                              ms=kw['ms'] * 0.65)
+            return ax.errorbar(x, y, **kw)
+        return eb
 
     def redraw(self):
         if hasattr(self, 'calib_sel'):
@@ -3425,7 +3468,7 @@ class ProbabilityWindow(QMainWindow):
             return name if len(name) <= limit else name[:limit] + '…'
         _names = [_tn(s.name) for s in act]
         if pooling:
-            _names.append('Pooled')
+            _names.append('Combined')
         _padded = dict(zip(_names, export.pad_names(_names, 8 * _ps, gap=0)))
         for k, (s, rk) in enumerate(zip(act, ranks)):
             if _only is not None and not any(s is o for o in _only):
@@ -3456,7 +3499,7 @@ class ProbabilityWindow(QMainWindow):
                                              alpha=0.18, zorder=1)
                     if self._ex('curve'):
                         self.ax.plot(axis, scaled, color=s.color,
-                                     lw=1.8 * _ps_line, zorder=6)   # over the points
+                                     lw=1.8 * _ps_line * self._curve_k(), zorder=6)   # over the points
                 # dashed "would-be" outline including the excluded points
                 if n_in < len(s.ages):
                     full = summed_gaussian_pdf(s.ages, sig, axis)
@@ -3476,12 +3519,13 @@ class ProbabilityWindow(QMainWindow):
                 if r:
                     band = r['sigma_int'] * da
                     if self._ex('wm'):
-                        self.ax.axvline(r['wm'], color=s.color, lw=1.4 * _ps_line,
-                                        ls='--', zorder=4)
-                        self.ax.axvspan(r['wm'] - band, r['wm'] + band, color=s.color,
-                                        alpha=0.08, zorder=1)
+                        self.ax.axvline(r['wm'], color=s.color, lw=1.4 * _ps_line * self._curve_k(),
+                                        ls=self._wm_ls(), zorder=4)
+                        if self._ex('wm_band'):
+                            self.ax.axvspan(r['wm'] - band, r['wm'] + band, color=s.color,
+                                            alpha=0.08, zorder=1)
             # individual analyses
-            _eb = self.ax.errorbar if self._ex('points') else (lambda *a, **k: None)
+            _eb = self._errorbar_drawer(_ps_ms)
             if density_mode:
                 # relative mode: rug near the bottom, one stripe per sample
                 y_top = 1.0
@@ -3587,23 +3631,25 @@ class ProbabilityWindow(QMainWindow):
                                              alpha=0.12, zorder=0.8)
                     if self._ex('curve'):
                         self.ax.plot(axis, scaled, color=_POOL_COLOR,
-                                     lw=2.0 * _ps_line, zorder=6.5)
+                                     lw=2.0 * _ps_line * self._curve_k(), zorder=6.5,
+                                     ls=_POOL_DASH if self._exv('pool_dash', False) else '-')
             if pr:
                 band = pr['sigma_int'] * da
                 if self._ex('wm'):
-                    self.ax.axvline(pr['wm'], color=_POOL_COLOR, lw=1.6 * _ps_line,
-                                    ls='--', zorder=4)
-                    self.ax.axvspan(pr['wm'] - band, pr['wm'] + band,
-                                    color=_POOL_COLOR, alpha=0.07, zorder=0.7)
+                    self.ax.axvline(pr['wm'], color=_POOL_COLOR, lw=1.6 * _ps_line * self._curve_k(),
+                                    ls=self._wm_ls(), zorder=4)
+                    if self._ex('wm_band'):
+                        self.ax.axvspan(pr['wm'] - band, pr['wm'] + band,
+                                        color=_POOL_COLOR, alpha=0.07, zorder=0.7)
                 # the pooled entry follows the samples unless the export
-                # asks otherwise ('Pooled age in legend')
+                # asks otherwise ('Combined age in legend')
                 _pl_tier = getattr(self, '_export_show', {}).get('pool_legend', 'same')
                 _pl_tier = (_lg_tier if _pl_tier == 'same' else
                             'off' if _pl_tier == 'name' else _pl_tier)
-                _plab = 'Pooled'
+                _plab = 'Combined'
                 if _pl_tier != 'off':
                     if _lg_tier != 'off':          # line up with the samples
-                        _plab = _padded['Pooled']
+                        _plab = _padded['Combined']
                         _pa = self._legend_ages(pr, _pl_tier, da, _af)
                         if _pl_tier != _lg_tier:
                             # not the tiers the legend heading names
@@ -3614,6 +3660,12 @@ class ProbabilityWindow(QMainWindow):
                     else:                          # names-only samples: say which σ
                         _pa = (f"  {pr['wm']:{_af}} ± {pr['sigma_' + _pl_tier] * da:{_af}} Ma"
                                f" ({da}σ {dict(ana='analytical', int='internal', ext='external')[_pl_tier]})")
+                    _plines = getattr(self, '_export_show', {}).get('pool_lines')
+                    if _plines in ('3', 'sig', 'nosig') and _pa.endswith(')') and ' (' in _pa:
+                        _head, _sig = _pa.rsplit(' (', 1)        # the σ level
+                        _pa = (_head if _plines == 'nosig' else
+                               _head + ' (' + _sig.rstrip(')').split(' ')[0] + ')'
+                               if _plines == 'sig' else _head + '\n(' + _sig)
                     _plab += (_pa + "\n"
                               f"MSWD={pr['mswd']:.2f}"
                               f"  p={pr.get('prob', float('nan')):.2f}"
@@ -3623,8 +3675,10 @@ class ProbabilityWindow(QMainWindow):
                                  if self._ex('legend_n') else "")
                               + (f"  ω={pr['overdispersion']*da:{_af}}"
                                  if 'overdispersion' in pr else ""))
-                legend.append(Line2D([0], [0], color=_POOL_COLOR, lw=2.2 * _ps_line,
-                                     ls='-', label=_plab))
+                legend.append(Line2D([0], [0], color=_POOL_COLOR,
+                                     lw=2.2 * _ps_line * self._curve_k(),
+                                     ls=_POOL_DASH if self._exv('pool_dash', False) else '-',
+                                     label=_plab))
                 rep = self._pool_text(pr, act)
 
         self.ax.set_xlabel('Age (Ma)', fontsize=11 * _ps)
@@ -3632,21 +3686,21 @@ class ProbabilityWindow(QMainWindow):
             self.ax.set_ylabel('Normalised probability (%)' if norm_mode else
                                'Probability (%)', fontsize=11 * _ps)
             if self.ylim_mode == 'manual' and self.y_max:
-                self.ax.set_ylim(0, self.y_max)
+                self.ax.set_ylim(-_FLOOR_GAP * self.y_max, self.y_max)
             else:
-                self.ax.set_ylim(0, _y_auto_max * 1.10)
+                self.ax.set_ylim(-_FLOOR_GAP * _y_auto_max * 1.10, _y_auto_max * 1.10)
         elif density_mode:
             self.ax.set_ylabel('Relative probability', fontsize=11 * _ps)
             if self.ylim_mode == 'manual' and self.y_max:
-                self.ax.set_ylim(0, self.y_max)
+                self.ax.set_ylim(-_FLOOR_GAP * self.y_max, self.y_max)
             else:
-                self.ax.set_ylim(0, 1.15)
+                self.ax.set_ylim(-_FLOOR_GAP * 1.15, 1.15)
         else:
             self.ax.set_ylabel('Rank', fontsize=11 * _ps)
             if self.ylim_mode == 'manual' and self.y_max:
-                self.ax.set_ylim(0, self.y_max)
+                self.ax.set_ylim(-_FLOOR_GAP * self.y_max, self.y_max)
             else:
-                self.ax.set_ylim(0, _rank_y_max * 1.10)
+                self.ax.set_ylim(-_FLOOR_GAP * _rank_y_max * 1.10, _rank_y_max * 1.10)
         if self.xlim_mode == 'manual' and self.x_lo is not None:
             self.ax.set_xlim(self.x_lo, self.x_hi)
         self.ax.xaxis.set_minor_locator(AutoMinorLocator())
@@ -3682,7 +3736,7 @@ class ProbabilityWindow(QMainWindow):
             for b in blocks:
                 rep += b + ['']
             if not rep:
-                rep = ['Enable Pool to combine all active samples.',
+                rep = ['Switch Combine on to combine all active samples.',
                        'Tip: click a point on the plot to include/exclude it.']
         if not getattr(self, '_offscreen', False):
             self.report.setPlainText('\n'.join(rep))
@@ -3970,8 +4024,7 @@ class ProbabilityWindow(QMainWindow):
             default_name=(self._mix_state['sample'].name or 'mixture').replace(' ', '_') + '_mixture',
             snapshot=self._mix_export_snapshot, title='Export figure: Mixture view',
             defaults=dict(width_cm=24.0, height_cm=14.0))
-        dlg.exec_()
-        self.redraw()
+        export.open_dialog(self, dlg, self.redraw)
 
     def _mix_export_panels(self):
         return [export.Panel('components', 'Components (ranked ages and curve)', fixed=True,
@@ -3981,7 +4034,7 @@ class ProbabilityWindow(QMainWindow):
 
     def _mix_export_options(self):
         return [
-            export.Option('layout', 'Layout', 'choice', wide=True,
+            export.Option('layout', 'Layout', 'choice', wide=True, group='Panel options',
                           values=[('window', 'As in the window: diagram left, the others right'),
                                   ('stacked', 'Stacked, top to bottom')],
                           tip='As in the window: the components diagram fills the left side and '
@@ -3991,7 +4044,7 @@ class ProbabilityWindow(QMainWindow):
             export.Option('fill', 'Shading by component', 'bool', True),
             export.Option('points', 'Individual analyses', 'bool', True),
             export.Option('bands', 'Component ages (line and band)', 'bool', True),
-            export.Option('legend_ages', 'Ages in legend', 'choice',
+            export.Option('legend_ages', 'Ages in legend', 'choice', group='Legend contents',
                           values=[('all', 'Age ± analytical / internal / external'),
                                   ('int', 'Age ± internal'),
                                   ('ana', 'Age ± analytical'),
@@ -3999,22 +4052,22 @@ class ProbabilityWindow(QMainWindow):
                                   ('off', 'Component names only')],
                           tip='What follows each component in the legend, at the 1σ/2σ '
                               'level and decimals set in the window.'),
-            export.Option('legend_n', 'Proportion and n in legend', 'bool', True),
-            *self._sigma_options(),
-            export.Option('legend_max', 'Components in legend', 'int', default=0,
+            export.Option('legend_n', 'Proportion and n in legend', 'bool', True, group='Legend contents'),
+            *self._sigma_options(bars='What is drawn'),
+            export.Option('legend_max', 'Components in legend', 'int', default=0, group='Legend contents',
                           lo=0, hi=10, placeholder='In range',
                           tip='How many components the legend lists, youngest first, '
                               'each with its colour, also ones outside the age range; '
                               'the others are summed up in one line.\n'
                               'In range: the components in the age range, and one line '
                               'for those outside it.'),
-            export.Option('legend_title', 'Legend heading', 'choice', group='Names',
+            export.Option('legend_title', 'Legend heading', 'choice', group='Legend contents',
                           values=[('model', 'Sample, model and number of analyses'),
                                   ('name_n', 'Sample and number of analyses'),
                                   ('name', 'Sample name'),
                                   ('off', 'None')]),
             export.Option('legend_k', 'Number of components in legend heading', 'bool', True,
-                          group='Names',
+                          group='Legend contents',
                           tip='Adds "3 components" (or "minimum age model") to the legend '
                               'heading, whichever heading is chosen above.'),
         ] + self._mix_stack_options() + [
@@ -4092,17 +4145,20 @@ class ProbabilityWindow(QMainWindow):
                           spec.get('line_scale', 1.0), spec.get('marker_scale', 1.0))
         fig.subplots_adjust(hspace=0.08)
 
-    def _sigma_options(self):
-        """σ of the ages and of the error bars in an exported figure."""
+    def _sigma_options(self, bars='Analyses and error bars'):
+        """σ of the ages and of the error bars in an exported figure (the
+        error-bar switch in the group *bars*)."""
         def vals(cur):
             return [('window', f'As in the window ({cur}σ)'), ('1', '1σ'), ('2', '2σ')]
         return [
             export.Option('age_sig', 'Ages at', 'choice', values=vals(self.age_sigma),
+                          group='Legend contents',
                           tip='σ of the ages in the legend and of the age bands.'),
-            export.Option('bar_sig', 'Error bars at', 'choice',
+            export.Option('bar_sig', 'Error bars at', 'choice', group=bars,
                           values=vals(self.display_sigma),
                           tip='σ of the error bars of the analyses.'),
             export.Option('legend_sigma', 'Error-bar σ in legend', 'bool', True,
+                          group='Legend contents',
                           tip='"Error bars ± 1σ" in the legend heading (the ages give '
                               'their σ in the line above it).'),
         ]
@@ -4371,7 +4427,7 @@ class ProbabilityWindow(QMainWindow):
             _fs_warn = full_systematics_warning(act[0].j_cfg)
         bar = '═' * 60
         L = [bar,
-             f"  POOLED AGE     {pr['wm']:.4f} ± {pr['sigma_ext']*ds:.4f} Ma"
+             f"  COMBINED AGE   {pr['wm']:.4f} ± {pr['sigma_ext']*ds:.4f} Ma"
              f"   ({ds}σ, external)",
              bar,
              f"  {method_label}",
@@ -4613,7 +4669,7 @@ class ProbabilityWindow(QMainWindow):
 
         self.pool_btn.blockSignals(True)
         self.pool_btn.setChecked(self.pool_on)
-        self.pool_btn.setText(f'Pool: {"on" if self.pool_on else "off"}')
+        self.pool_btn.setText(f'Combine: {"on" if self.pool_on else "off"}')
         self.pool_btn.blockSignals(False)
 
         if self.xlim_mode == 'manual' and self.x_lo is not None and self.x_hi is not None:
@@ -4638,17 +4694,36 @@ class ProbabilityWindow(QMainWindow):
     def _export_options(self):
         act = self._active_all()
         opts = [
-            export.Option('curve', 'Probability curves', 'bool', True),
-            export.Option('fill', 'Shading under the curves', 'bool', True),
-            export.Option('dashed', 'Dashed curve (excluded)', 'bool', True),
-            export.Option('points', 'Individual analyses', 'bool', True),
-            export.Option('wm', 'Weighted-mean line', 'bool', True),
+            export.Option('curve', 'Probability curves', 'bool', True, group='Curves'),
+            export.Option('fill', 'Shading under the curves', 'bool', True,
+                          styles={'clean': False}, group='Curves'),
+            export.Option('dashed', 'Dashed curve of all analyses (with the excluded)',
+                          'bool', True, styles={'clean': False}, group='Curves',
+                          tip='A sample with excluded analyses: a second, dashed curve '
+                              'of all its analyses, the excluded ones included.'),
+            export.Option('points', 'Individual analyses', 'bool', True, group='Analyses and error bars'),
+            export.Option('wm', 'Weighted-mean line', 'bool', True, group='Weighted mean'),
+            export.Option('wm_band', 'Band around the weighted mean', 'bool', True,
+                          styles={'clean': False}, group='Weighted mean',
+                          tip='The weighted mean ± its uncertainty as a shaded band '
+                              'behind the weighted-mean line.'),
+            export.Option('marks', 'Symbols', 'choice', 'filled', group='Analyses and error bars',
+                          values=[('filled', 'Included filled, excluded open'),
+                                  ('open', 'Included open, excluded small and faint')],
+                          styles={'clean': 'open'}),
+            export.Option('caps', 'Error-bar end caps', 'bool', True,
+                          styles={'clean': False}, group='Analyses and error bars'),
+            export.Option('thin', 'Thin curves', 'bool', False, styles={'clean': True},
+                          group='Curves', tip='Probability curves at about half the line width.'),
+            export.Option('pool_dash', 'Combined curve dashed', 'bool', False,
+                          styles={'clean': True}, group='Curves'),
             export.Option('split', 'Samples in separate panels', 'bool', False,
+                          group='Panel options',
                           tip='The samples in panels stacked on one age axis, one '
                               'sample each unless set otherwise under Panels, '
-                              'with the pooled curve in every panel when Pool is '
+                              'with the combined curve in every panel when Combine is '
                               'on. Best with the Y axis on Normalised.'),
-            export.Option('legend_ages', 'Ages in legend', 'choice',
+            export.Option('legend_ages', 'Ages in legend', 'choice', group='Legend contents',
                           values=[('all', 'WM ± analytical / internal / external'),
                                   ('int', 'WM ± internal'),
                                   ('ana', 'WM ± analytical'),
@@ -4658,25 +4733,33 @@ class ProbabilityWindow(QMainWindow):
                               'level and decimals set in the window. Internal = '
                               'analytical + J. MSWD and p stay with the ages.'),
             *self._sigma_options(),
-            export.Option('legend_n', 'n in legend', 'bool', True,
+            export.Option('legend_n', 'n in legend', 'bool', True, group='Legend contents',
                           tip='Included analyses out of all, e.g. n = 46/56: after each sample '
-                              'when Pool is off, on the pooled entry only when '
-                              'Pool is on.'),
-            export.Option('pool_legend', 'Pooled age in legend', 'choice',
+                              'when Combine is off, on the combined entry only when '
+                              'Combine is on.'),
+            export.Option('pool_legend', 'Combined age in legend', 'choice', group='Legend contents',
                           values=[('same', 'As the samples'),
-                                  ('int', 'Pooled age ± internal'),
-                                  ('ana', 'Pooled age ± analytical'),
-                                  ('ext', 'Pooled age ± external'),
-                                  ('all', 'Pooled age ± all three'),
+                                  ('int', 'Combined age ± internal'),
+                                  ('ana', 'Combined age ± analytical'),
+                                  ('ext', 'Combined age ± external'),
+                                  ('all', 'Combined age ± all three'),
                                   ('name', 'Name only')],
-                          tip='The pooled entry on its own, e.g. names only for '
-                              'the samples but the pooled age with its error. '
-                              'Only shown when Pool is on.'),
+                          tip='The combined entry on its own, e.g. names only for '
+                              'the samples but the combined age with its error. '
+                              'Only shown when Combine is on.'),
+            export.Option('pool_lines', 'Combined entry', 'choice', group='Legend contents',
+                          values=[('2', 'On two lines'),
+                                  ('3', 'On three lines (σ on its own line)'),
+                                  ('sig', 'With the σ level only, e.g. (2σ)'),
+                                  ('nosig', 'Without the σ level (give it in the caption)')],
+                          tip='Three lines, or leaving out which σ, make the combined '
+                              'entry narrower, for a legend in columns under a '
+                              'narrow plot.'),
             # Names: the main window's, the experiment names as loaded (before
             # any renaming), or typed.  The fields are always editable and show
             # the chosen names; pick 'Typed below' to put edits in the figure.
             export.Option(
-                'names_from', 'Names in the figure', 'choice', group='Names',
+                'names_from', 'Names in the figure', 'choice', group='Title and names',
                 wide=True,
                 values=[('window', 'Main window'),
                         ('raw', 'Experiment names (as loaded, before renaming)'),
@@ -4684,8 +4767,9 @@ class ProbabilityWindow(QMainWindow):
                 tip='Main window: the sample names as they are now. Experiment '
                     'names: the names the files came with, even if renamed since. '
                     'The fields below show the chosen names; edit them, then '
-                    'pick "Typed below" to use your edits.'),
-            export.Option('title', 'Title', 'text', group='Names', wide=True,
+                    'pick "Typed below" to use your edits. Type \\n in a name '
+                    'for a line break.'),
+            export.Option('title', 'Title', 'text', group='Title and names', wide=True,
                           placeholder='no title'),
         ]
         # only the samples that are drawn (ticked, with data) get a field
@@ -4693,7 +4777,7 @@ class ProbabilityWindow(QMainWindow):
             exp = sm.experiment_name()
             opts.append(export.Option(
                 f'name_{k}', f'Sample {k + 1}' + ('' if exp else ' (no exp. name)'),
-                'text', group='Names', wide=True, default=sm.name,
+                'text', group='Title and names', wide=True, default=sm.name,
                 tip=('' if exp else
                      'No experiment name was saved with this sample (it was '
                      'loaded before experiment names were kept). Load its '
@@ -4703,7 +4787,7 @@ class ProbabilityWindow(QMainWindow):
         if len(act) > 1:
             for k, sm in enumerate(act):
                 opts.append(export.Option(
-                    f'panel_{k}', sm.name, 'choice', group='Panels',
+                    f'panel_{k}', sm.name, 'choice', group='Panel options',
                     values=[(str(i + 1), f'Panel {i + 1}') for i in range(len(act))],
                     default=str(k + 1), depends=('split', True),
                     tip='Samples given the same panel are drawn together in it, '
@@ -4757,7 +4841,7 @@ class ProbabilityWindow(QMainWindow):
             nm = (sm.experiment_name() if src == 'raw' else
                   opts.get(f'name_{k}') if src == 'typed' else None)
             if nm:
-                sm.name = nm
+                sm.name = nm.replace('\\n', '\n')     # typed \n: a line break
         self.fig = fig
         self._offscreen = True
         self._export_show = dict(opts)
@@ -4799,14 +4883,13 @@ class ProbabilityWindow(QMainWindow):
                 cur = a.get_ylim()
                 a.set_ylim(cur[0] if y0 is None else y0,
                            cur[1] if y1 is None else y1)
-        if len(axes) > 1 and spec.get('legend') in ('below', 'above', 'outside'):
+        _below = spec.get('legend') in ('below', 'below-full')
+        if len(axes) > 1 and (_below or spec.get('legend') in ('above', 'outside')):
             # outside the panels: one legend for the stack, each entry once
             # (the pooled entry is in every panel; it goes last, after the samples)
-            export.merge_legends(axes, axes[-1] if spec.get('legend') == 'below'
-                                 else axes[0],
-                                 last=lambda lab: lab.lstrip().startswith('Pooled'))
-            export.place_legend(axes[-1] if spec.get('legend') == 'below'
-                                else axes[0], spec)
+            export.merge_legends(axes, axes[-1] if _below else axes[0],
+                                 last=lambda lab: lab.lstrip().startswith('Combined'))
+            export.place_legend(axes[-1] if _below else axes[0], spec)
         else:
             for a in axes:
                 export.place_legend(a, spec)
@@ -4826,7 +4909,7 @@ class ProbabilityWindow(QMainWindow):
         box = getattr(lg, '_legend_handle_box', None)
         cols = box.get_children() if box is not None else []
         if (len(cols) > 1 and len(cols[-1].get_children()) == 1
-                and lg.get_texts()[-1].get_text().lstrip().startswith('Pooled')):
+                and lg.get_texts()[-1].get_text().lstrip().startswith('Combined')):
             box.align = 'center'
 
     _fixed_frame = staticmethod(export.fixed_frame)
@@ -4847,8 +4930,7 @@ class ProbabilityWindow(QMainWindow):
             self, 'ageprob', self._export_panels(), self._export_options(),
             self._export_render, default_name=name,
             snapshot=self._export_snapshot)
-        dlg.exec_()
-        self.redraw()
+        export.open_dialog(self, dlg, self.redraw)
 
     def _export_snapshot(self, spec):
         """Axis ranges the figure is drawn with now, for a preset to keep:
@@ -4979,7 +5061,7 @@ class ProbabilityWindow(QMainWindow):
         method_label = ('GLS + ML random-effects (after Vermeesch 2015 §13)'
                         if _STAT_METHOD == METHOD_GLS
                         else 'WM + √MSWD')
-        _sink = export.TableSink(path, results_note='The analyses of each sample, the sample results and the pooled result.')
+        _sink = export.TableSink(path, results_note='The analyses of each sample, the sample results and the combined result.')
         with _sink as fh:
             w = csv.writer(fh)
             w.writerow([f'# Statistics: {method_label}  |  Covariance: shared J + calibration (Vermeesch 2015 §13, both methods)'])
@@ -5075,7 +5157,7 @@ class ProbabilityWindow(QMainWindow):
             if self.pool_on:
                 pr = self.pool()
                 if pr:
-                    w.writerow(['POOLED RESULT'])
+                    w.writerow(['COMBINED RESULT'])
                     w.writerow(['WM Age (Ma)',
                                 f'±{sig_lbl} Ana (Ma)', f'±{sig_lbl} Int (Ma)',
                                 f'±{sig_lbl} Ext (Ma)',
@@ -5100,7 +5182,7 @@ class ProbabilityWindow(QMainWindow):
                         pr['n'], 'yes' if pr['overdispersed'] else 'no',
                         f"{pr['mswd_scale']:.4f}", ngrp, 'yes' if self.corr_j else 'no'])
                     w.writerow([])
-                    w.writerow(['Pool method', method_label])
+                    w.writerow(['Combining method', method_label])
                     if 'overdispersion' in pr:
                         w.writerow(['Overdispersion',
                                     f"ML random-effects ω = ±{pr['overdispersion']*ds:.5f} Ma ({ds}σ)"])
@@ -5110,7 +5192,7 @@ class ProbabilityWindow(QMainWindow):
                     # position groups exactly as the pool's ρ has them
                     w.writerow(['Position groups', str(ngrp),
                                 'all correlated, ρ=1 (Force corr. J)' if self.corr_j
-                                else 'from the J correlation used in the pool'])
+                                else 'from the J correlation used in the combined age'])
                     for g_idx, (gmembers, gshared) in enumerate(_groups, 1):
                         w.writerow([f'Position group {g_idx}',
                                     _JMODE_DISPLAY.get(gmembers[0].j_cfg.get('ageFluxMode', 'imported'), ''),

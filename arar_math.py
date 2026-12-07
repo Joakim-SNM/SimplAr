@@ -3164,8 +3164,14 @@ def mixture_xlim(t, s, fit, ds=2):
 # ---------------------------------------------------------------------------
 # drawing
 # ---------------------------------------------------------------------------
-MIXTURE_COLORS = ['#1f77b4', '#d62728', '#2ca02c', '#9467bd', '#ff7f0e',
-                  '#17becf', '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22']
+# Okabe & Ito's colour-blind-safe colours in the order of the old palette
+# (blue, red, green, purple, orange, cyan): in that palette the red and green
+# of components 2 and 3 were the same colour to a deuteranope.  Beyond six,
+# the old palette's brown, pink, grey and olive.
+MIXTURE_COLORS = ['#0072B2', '#D55E00', '#009E73', '#CC79A7', '#E69F00',
+                  '#56B4E9', '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22']
+# a gap under the lowest rank, so it and the curves at zero keep off the frame
+FLOOR_GAP = 0.03
 MIXTURE_GREY = '#9a9a9a'
 
 
@@ -3290,7 +3296,7 @@ def draw_components(ax, t, s, fit, xlim, tiers, ds=2, dec=3, title=None, show=No
                f'+{m} other components\n({rest[0]:.4g}–{rest[-1]:.4g} Ma)')
         ax.plot([], [], color='none', label=lab)
     ax.set_xlim(lo, hi)
-    ax.set_ylim(0, n * 1.08)
+    ax.set_ylim(-FLOOR_GAP * n * 1.08, n * 1.08)
     ax.set_xlabel('Age (Ma)')
     ax.set_ylabel('Rank')
     ax.xaxis.set_minor_locator(AutoMinorLocator())

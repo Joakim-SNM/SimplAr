@@ -924,8 +924,8 @@ def test_age_distribution_normalised():
     legs = [a.get_legend() for a in fig.axes if a.get_legend() is not None]
     labels = [t.get_text() for t in legs[0].get_texts()]
     assert len(fig.axes) == 2 and len(legs) == 1 and legs[0].axes is fig.axes[-1], legs
-    assert sum(l.lstrip().startswith('Pooled') for l in labels) == 1, labels
-    assert labels[-1].lstrip().startswith('Pooled'), labels
+    assert sum(l.lstrip().startswith('Combined') for l in labels) == 1, labels
+    assert labels[-1].lstrip().startswith('Combined'), labels
     assert 'n=22/22' in labels[-1], labels[-1]          # included / all analyses
     # σ of the ages and of the error bars in the heading, as in Plateau & isochron
     assert legs[0].get_title().get_text() == ('Weighted mean ± 2σ (analytical / internal / '
@@ -1280,6 +1280,116 @@ def test_recalculator_and_converter_calibration():
           'converter: the TCs age on the chosen calibration')
 
 
+def test_stack_colours_by_prefix():
+    print('Plateau stack export: one colour per name prefix')
+    import export
+    from matplotlib.figure import Figure
+    w = make_stack()
+    for s, t in zip(w._sessions, ('OSU-a', 'OSU-b', 'QL-c')):
+        s['title'] = t
+    spec = export.default_spec(w._export_panels(), w._export_options())
+    spec['options']['colour_by'] = 'prefix'
+    cols = [s['color'] for s in w._export_sessions(spec)]
+    assert cols[0] == cols[1] != cols[2], cols
+    for p in spec['panels']:
+        p['on'] = p['id'] in ('p40', 'cak', 'age')
+    fig = Figure(figsize=export.figsize(spec))
+    w._export_render(fig, spec)
+    labels = [t.get_text() for a in fig.axes if a.get_legend() is not None
+              for t in a.get_legend().get_texts()]
+    assert labels == ['OSU', 'QL'], labels
+    print('  ok  OSU-a and OSU-b share a colour; the legend lists OSU and QL once each')
+
+
+def test_stack_colours_chosen_and_opacity():
+    print('Plateau stack export: chosen colours and see-through steps')
+    import export
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Rectangle
+    w = make_stack()
+    for s, t in zip(w._sessions, ('OSU-a', 'OSU-b', 'QL-c')):
+        s['title'] = t
+    decl = w._export_options()
+    ids = {o.id: o for o in decl}
+    assert 'gcol:OSU' in ids and 'gcol:QL' in ids and ids['gcol:QL'].kind == 'colour', sorted(ids)
+    spec = export.default_spec(w._export_panels(), decl)
+    spec['options'].update(colour_by='prefix', **{'gcol:QL': '#56b4e9'}, step_alpha=0.5)
+    out = w._export_sessions(spec)
+    assert out[2]['color'] == '#56b4e9' and out[0]['color'] != '#56b4e9', [s['color'] for s in out]
+    for p in spec['panels']:
+        p['on'] = p['id'] in ('p40', 'cak', 'age')
+    fig = Figure(figsize=export.figsize(spec))
+    w._export_render(fig, spec)
+    rects = [r for a in fig.axes for r in a.patches if isinstance(r, Rectangle)
+             and r.get_facecolor()[3] == 0 and r.get_linewidth() > 0]   # the step outlines
+    assert rects and all(abs(r.get_alpha() - 0.5) < 1e-9 for r in rects), {r.get_alpha() for r in rects}
+    spec['options'].update(colour_by='aliquot', col_1='#000000')
+    assert [s['color'] for s in w._export_sessions(spec)][1] == '#000000'
+    print('  ok  a colour per lab and per aliquot; steps at the chosen opacity')
+    # step lines: Step line width x, and Line width x reaches the outlines too
+    def widths(**kw):
+        import copy
+        sp = copy.deepcopy(spec)
+        sp['options']['step_lw'] = kw.get('step', 1.0)
+        sp['line_scale'] = kw.get('lines', 1.0)
+        f = Figure(figsize=export.figsize(sp))
+        w._export_render(f, sp)
+        rl = {round(r.get_linewidth(), 3) for a in f.axes for r in a.patches
+              if isinstance(r, Rectangle) and r.get_facecolor()[3] == 0
+              and r.get_linewidth() > 0 and r.get_linestyle() == '-'}
+        return rl
+    assert widths() == {1.2} and widths(step=1.5) == {1.8} and widths(lines=2.0) == {2.4}, \
+        (widths(), widths(step=1.5), widths(lines=2.0))
+    # the dialog's colour field: chosen, shown, back to automatic
+    dlg = export.FigureExportDialog(w, 'plateau_stack', w._export_panels(), decl, w._export_render)
+    b = dlg._opt_widgets['gcol:QL'][0]
+    export.choose_colour = lambda *a, **k: '#d55e00'
+    b._choose()
+    assert dlg.spec['options']['gcol:QL'] == '#d55e00' and b.text() == '#d55e00'
+    b.set_value(''); b.changed.emit()
+    assert dlg.spec['options']['gcol:QL'] == '' and b.text() == 'Automatic'
+    # a click opens the chooser; Automatic sits on the right-click menu
+    cb = dlg._opt_widgets['colour_by'][0]
+    cb.setCurrentIndex(cb.findData('prefix'))           # the lab colours apply
+    assert b.isEnabled()
+    export.choose_colour = lambda *a, **k: '#0072b2'
+    b.click()
+    assert dlg.spec['options']['gcol:QL'] == '#0072b2'
+    b._auto()
+    assert dlg.spec['options']['gcol:QL'] == '' and b.menu() is None
+    # right-click: the palette by exact code, a typed code, Automatic
+    from PyQt5.QtWidgets import QMenu, QInputDialog
+    from PyQt5.QtCore import QPoint
+    menus, keep = [], QMenu.exec_
+    QMenu.exec_ = lambda m, *a: menus.append(m)
+    try:
+        b._menu(QPoint(2, 2))
+        acts = {a.text().split()[0]: a for a in menus[-1].actions() if a.text()}
+        assert '#D55E00' in acts and '#1F77B4' in acts and 'Automatic' in acts, list(acts)
+        acts['#D55E00'].trigger()
+        assert dlg.spec['options']['gcol:QL'] == '#d55e00'
+        keep_get = QInputDialog.getText
+        QInputDialog.getText = staticmethod(lambda *a, **k: ('#56B4E9', True))
+        acts['Type'].trigger()
+        QInputDialog.getText = keep_get
+        assert dlg.spec['options']['gcol:QL'] == '#56b4e9'
+    finally:
+        QMenu.exec_ = keep
+    dlg.close()
+    # the dialog does not block the windows, so the chooser's Pick Screen Color
+    # reaches them; one dialog per window, and the window is redrawn after it
+    done = []
+    d1 = export.FigureExportDialog(w, 'plateau_stack', w._export_panels(), decl, w._export_render)
+    export.open_dialog(w, d1, lambda: done.append(1))
+    assert d1.isVisible() and not d1.isModal() and w._export_dialog is d1
+    d2 = export.FigureExportDialog(w, 'plateau_stack', w._export_panels(), decl, w._export_render)
+    export.open_dialog(w, d2)
+    assert done == [1] and w._export_dialog is d2, done
+    d2.close()
+    print('  ok  the colour button: choose, exact colours on right-click, automatic; '
+          'step line width')
+
+
 if __name__ == '__main__':
     test_launcher_and_about()
     test_every_window_opens()
@@ -1309,4 +1419,6 @@ if __name__ == '__main__':
     test_age_distribution_calibration()
     test_route_survives_files()
     test_recalculator_and_converter_calibration()
+    test_stack_colours_by_prefix()
+    test_stack_colours_chosen_and_opacity()
     print('ALL PASSED')

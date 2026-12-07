@@ -1540,7 +1540,9 @@ class PlateauCanvas(FigureCanvas):
             x  = s['cs']
             bw = max(s['ce'] - s['cs'], 0.0)
             in_plat = err_key and (i in pset)
-            lw = 1.6 if in_plat else 1.0
+            # export: step line width x line width for the outlines (patches
+            # are not rescaled afterwards; the joining lines are)
+            lw = (1.6 if in_plat else 1.0) * getattr(self, '_step_rect_k', 1.0)
             ax.add_patch(Rectangle(
                 (x, lo_i), bw, hi_i - lo_i,
                 facecolor=face, edgecolor=color, linewidth=lw, zorder=2,
@@ -1562,7 +1564,8 @@ class PlateauCanvas(FigureCanvas):
                         lc = '#1565c0'
                     else:
                         lc = '#111111'
-                    ax.plot([cx, cx], [gap_lo, gap_hi], color=lc, linewidth=1.0, zorder=2)
+                    ax.plot([cx, cx], [gap_lo, gap_hi], color=lc, zorder=2,
+                            linewidth=getattr(self, '_step_line_k', 1.0))
 
     def _draw_bracket(self, ax, steps_c, plateau, pset, age_range,
                       display_1sigma=False, age_dec=2):
@@ -1690,7 +1693,7 @@ def _draw_overlay_figure(fig, sessions, age_range, global_cfg=None, combined_e1s
                          display_1sigma=False, age_dec=2,
                          panel_layout=None, axes_out=None, cak_label='Ca/K',
                          show_legend=True, title='', show_bracket=True,
-                         show_err_box=True, legend_title='', legend_mono=False,
+                         show_err_box=True, legend_title='',
                          bracket_at=None, gaps=None, text_k=1.0,
                          label_top=False):
     """Draw the three-panel overlay spectrum into *fig*.
@@ -1728,7 +1731,8 @@ def _draw_overlay_figure(fig, sessions, age_range, global_cfg=None, combined_e1s
         [s.get('err_cak', 0.0) for s in all_act],
         gas_pct=[s.get('pct39Ar') for s in all_act]) if all_act else (0.0, 10.0)
 
-    def _draw_boxes(ax, steps_c, val_key, err_key, yr, color, scale=1.0):
+    def _draw_boxes(ax, steps_c, val_key, err_key, yr, color, scale=1.0, alpha=1.0,
+                    lw_k=(1.0, 1.0)):
         yr_span    = yr[1] - yr[0]
         fixed_half = yr_span * 0.017
         top        = yr[1] + yr_span
@@ -1746,7 +1750,7 @@ def _draw_overlay_figure(fig, sessions, age_range, global_cfg=None, combined_e1s
             ax.add_patch(Rectangle(
                 (s['cs'], lo_i), bw, hi_i - lo_i,
                 facecolor='none', edgecolor=ec,
-                linewidth=lw, linestyle=ls, zorder=2,
+                linewidth=lw * lw_k[0], linestyle=ls, zorder=2, alpha=alpha,
             ))
             nx = steps_c[i + 1] if i + 1 < len(steps_c) else None
             nb = (_box_bounds(nx, val_key, err_key, scale, fixed_half, top)
@@ -1758,7 +1762,7 @@ def _draw_overlay_figure(fig, sessions, age_range, global_cfg=None, combined_e1s
                     nx_exc = nx.get('status', 'normal') == 'excluded'
                     lc = '#aaaaaa' if (exc or nx_exc) else color
                     ax.plot([s['ce'], s['ce']], [gap_lo, gap_hi],
-                            color=lc, linewidth=lw * 0.8, zorder=2)
+                            color=lc, linewidth=lw * 0.8 * lw_k[1], zorder=2, alpha=alpha)
 
     _ov_scale = 1.0 if display_1sigma else 2.0
     legend_handles = []
@@ -1769,14 +1773,21 @@ def _draw_overlay_figure(fig, sessions, age_range, global_cfg=None, combined_e1s
         # Skip excluded aliquots entirely, not drawn on the diagram
         if sess.get('excluded', False):
             continue
-        _draw_boxes(ax_p40, steps_c, 'pct40',   None,      yr_p40,    color)
+        a = float(sess.get('alpha', 1.0))   # the export's step opacity
+        k = (float(sess.get('rect_lw', 1.0)), float(sess.get('line_lw', 1.0)))
+        _draw_boxes(ax_p40, steps_c, 'pct40',   None,      yr_p40,    color, alpha=a,
+                    lw_k=k)
         _draw_boxes(ax_cak, steps_c, 'caK',     'err_cak', yr_cak,    color,
-                    scale=_ov_scale)
+                    scale=_ov_scale, alpha=a, lw_k=k)
         _draw_boxes(ax_age, steps_c, 'age',     'err1s',   age_range, color,
-                    scale=_ov_scale)
-        legend_handles.append(Line2D([0], [0], color=color, linewidth=2,
-                                     label=(sess.get('legend_label')
-                                            or sess.get('title', f'#{si+1}'))))
+                    scale=_ov_scale, alpha=a, lw_k=k)
+        grp = sess.get('legend_group')      # aliquots coloured by name prefix
+        if grp is None:
+            legend_handles.append(Line2D([0], [0], color=color, linewidth=2,
+                                         label=(sess.get('legend_label')
+                                                or sess.get('title', f'#{si+1}'))))
+        elif grp not in [h.get_label() for h in legend_handles]:
+            legend_handles.append(Line2D([0], [0], color=color, linewidth=2, label=grp))
 
     # Only include non-excluded sessions in the combined plateau bracket
     all_plat = [s for sess in active_sessions
@@ -1877,11 +1888,8 @@ def _draw_overlay_figure(fig, sessions, age_range, global_cfg=None, combined_e1s
                             transform=ax_age.transAxes, clip_on=True, zorder=5)
 
     if legend_handles and show_legend:
-        # monospace when ages are listed, so they line up in one column
-        _lprop = ({'family': ['Courier New', 'DejaVu Sans Mono', 'monospace'],
-                   'size': 7.5} if legend_mono else {'size': 7.5})
         ax_age.legend(handles=legend_handles, loc='lower right',
-                      prop=_lprop, framealpha=0.88,
+                      prop={'size': 7.5}, framealpha=0.88,
                       title=legend_title or None, title_fontsize=7.5).set_zorder(20)
 
     ax_p40.set_ylabel('%⁴⁰Ar*',               fontsize=9)
@@ -2935,7 +2943,7 @@ class _StatsDialog(QDialog):
 
         # Brief method note
         if mode == 'stack' and nk != nv:
-            note = (f"WM pools all {nk} steps in ratio space (n = steps); GLS + ML "
+            note = (f"WM combines all {nk} steps in ratio space (n = steps); GLS + ML "
                     f"combines {nv} plateau ages (n = aliquots). Both use the "
                     f"shared J and calibration covariance.")
         else:
@@ -4134,11 +4142,11 @@ class PlateauWindow(QMainWindow):
         self._cb_wm_n.addItem("n = aliquots", 'aliquots')
         self._cb_wm_n.setToolTip(
             "Basis for WM + √MSWD (ignored by GLS + ML, which is always per-aliquot):\n"
-            "  n = steps, pool every plateau step's ratio into one weighted mean\n"
+            "  n = steps, combine every plateau step's ratio into one weighted mean\n"
             "     (steps normalised to one J\u2081 in ratio space; each aliquot's J\n"
             "     error is carried once, by its share of the mean).\n"
             "  n = aliquots, collapse each plateau to its age first, then weighted-\n"
-            "     mean the aliquot ages. Matches the Age distribution tool's pooled\n"
+            "     mean the aliquot ages. Matches the Age distribution tool's combined\n"
             "     result (same combine engine), so loading the aliquots there agrees.")
         self._cb_wm_n.setCurrentIndex(
             max(self._cb_wm_n.findData(self._wm_n_basis), 0))
@@ -6653,7 +6661,7 @@ class PlateauWindow(QMainWindow):
 
     @staticmethod
     def _layout_options():
-        L = 'Layout (spacing)'
+        L = 'Spacing'
         return [
             export.Option('iso_place', 'Isochrons are', 'choice', group=L,
                           values=[('below', 'Below the spectrum'),
@@ -6695,27 +6703,36 @@ class PlateauWindow(QMainWindow):
         except Exception:
             return False
 
+    _STEP_LW_TIP = ('The width of the step outlines and of the lines joining the '
+                    'steps, on top of Line width ×.')
+
     def _export_options(self):
         """Switches offered by the export dialog, grouped into boxes."""
         yr = self._compute_age_range()
         opts = [
-            export.Option('cak_mode', 'Ratio panel', 'choice',
+            export.Option('cak_mode', 'Ratio panel shows', 'choice', group='Panel options',
                           default='kca' if self._kca_view() else 'cak',
                           values=[('cak', 'Ca/K'), ('kca', 'K/Ca')],
                           tip='K/Ca plots 1/(Ca/K); the error box is the image of '
                               'the Ca/K error, and steps with Ca/K ≤ 0 are left out.'),
-            export.Option('show_title', 'Title', 'bool', True),
-            export.Option('show_err_box', 'Error box', 'bool', True,
-                          tip='The analytical / external note in the corner.'),
+            export.Option('show_title', 'Show the title', 'bool', True,
+                          group='Title and names'),
+            export.Option('show_err_box', 'Analytical / external note (lower left)',
+                          'bool', True,
+                          tip='The analytical and external errors of the age, as a '
+                              'note in the lower left corner of the age panel.'),
         ]
         if self._stack_mode:
             opts += [
-                export.Option('show_bracket', 'Combined age label', 'bool', True),
-                export.Option('bracket_at', 'Line at (Ma)', 'text', placeholder='auto',
+                export.Option('show_bracket', 'Combined plateau age line', 'bool', True),
+                export.Option('bracket_at', 'Combined-age line at (Ma)', 'text',
+                              placeholder='auto',
                               depends=('show_bracket', True),
                               tip='Age (Ma) the plateau line sits at; type a lower value to bring the line and its label down. Blank = automatic, just above the tallest plateau step. The label always stays inside the panel.'),
-                export.Option('show_legend', 'Aliquot legend', 'bool', True),
+                export.Option('show_legend', 'Show the aliquot legend', 'bool', True,
+                              group='Legend contents'),
                 export.Option('legend_ages', 'Ages in legend', 'choice',
+                              group='Legend contents',
                               values=[('off', 'Names only'),
                                       ('all', 'Plateau age ± analytical / internal / external'),
                                       ('int', 'Plateau age ± internal'),
@@ -6725,22 +6742,39 @@ class PlateauWindow(QMainWindow):
                               tip='Each aliquot\'s plateau age next to its name, '
                                   'at the 1σ/2σ level and decimals shown in the '
                                   'window. Internal = analytical + J.'),
+                export.Option('colour_by', 'Colour by', 'choice', group='Steps',
+                              values=[('aliquot', 'One per aliquot'),
+                                      ('prefix', 'One per name prefix (e.g. OSU-…, QL-…)')],
+                              tip='One per name prefix: aliquots whose names start with the '
+                                  'same text before the first "-" share a colour and one '
+                                  'legend entry (e.g. one per lab). Rename the aliquots '
+                                  'under Names to group them differently.'),
+                export.Option('step_lw', 'Step line width ×', 'float', 1.0, lo=0.2,
+                              hi=4.0, step=0.1, group='Steps', tip=self._STEP_LW_TIP),
+                export.Option('step_alpha', 'Step opacity', 'float', 1.0, lo=0.1, hi=1.0,
+                              step=0.05, group='Steps',
+                              tip='Below 1 the step outlines are see-through, so '
+                                  'overlapping aliquots show through each other.'),
             ]
+            opts += self._stack_colour_options()
         else:
             opts += [
-                export.Option('show_bracket', 'Plateau bracket', 'bool', True),
-                export.Option('bracket_at', 'Line at (Ma)', 'text', placeholder='auto',
+                export.Option('show_bracket', 'Plateau bracket and age', 'bool', True),
+                export.Option('bracket_at', 'Plateau line at (Ma)', 'text',
+                              placeholder='auto',
                               depends=('show_bracket', True),
                               tip='Age (Ma) the plateau line sits at; type a lower value to bring the line and its label down. Blank = automatic, just above the tallest plateau step. The label always stays inside the panel.'),
                 export.Option('show_step_labels', 'Step labels', 'bool', True),
                 export.Option('show_int_age', 'Total-gas age', 'bool', True),
+                export.Option('step_lw', 'Step line width ×', 'float', 1.0, lo=0.2,
+                              hi=4.0, step=0.1, tip=self._STEP_LW_TIP),
             ]
         # names: the figure title, plus one field per aliquot in stack mode
         # Names: the main window's, the experiment names as loaded (before any
         # renaming), or typed.  The fields are always editable and show the
         # chosen names; pick 'Typed below' to put edits in the figure.
         opts.append(export.Option(
-            'names_from', 'Names in the figure', 'choice', group='Names', wide=True,
+            'names_from', 'Names in the figure', 'choice', group='Title and names', wide=True,
             values=[('window', 'Main window'),
                     ('raw', 'Experiment names (as loaded, before renaming)'),
                     ('typed', 'Typed below')],
@@ -6751,7 +6785,7 @@ class PlateauWindow(QMainWindow):
                    'edit them, then pick "Typed below" to use your edits.')))
         if self._stack_mode:
             opts.append(export.Option(
-                'title', 'Title', 'text', group='Names', wide=True,
+                'title', 'Title', 'text', group='Title and names', wide=True,
                 default='Stacked aliquots', placeholder='figure title'))
             # excluded (×) aliquots are not drawn, so they get no field
             for k, sess in enumerate(self._sessions):
@@ -6759,7 +6793,7 @@ class PlateauWindow(QMainWindow):
                     continue
                 cur = sess.get('title', f'Aliquot {k + 1}')
                 opts.append(export.Option(
-                    f'name_{k}', f'Aliquot {k + 1}', 'text', group='Names', wide=True,
+                    f'name_{k}', f'Aliquot {k + 1}', 'text', group='Title and names', wide=True,
                     default=cur,
                     follows=('names_from', {'window': cur,
                                             'raw': sess.get('orig_title') or cur}),
@@ -6767,7 +6801,7 @@ class PlateauWindow(QMainWindow):
         else:
             cur = self.title_edit.text()
             opts.append(export.Option(
-                'title', 'Title', 'text', group='Names', wide=True, default=cur,
+                'title', 'Title', 'text', group='Title and names', wide=True, default=cur,
                 placeholder='figure title',
                 follows=('names_from', {'window': cur,
                                         'raw': self._raw_single_title()})))
@@ -6929,13 +6963,13 @@ class PlateauWindow(QMainWindow):
                 export.Option(f'{pre}_y1', 'to', 'text', group=grp, page=page,
                               placeholder='auto'),
             ]
-        if page == 1:
-            o += [
+        if page == 1:                   # whether the page is exported comes first
+            o = [
                 export.Option('iso_page', 'As page 2 of the PDF', 'bool', False,
                               group='Export this page', page=page),
                 export.Option('iso_file', 'As a separate file', 'bool', False,
                               group='Export this page', page=page),
-            ]
+            ] + o
         return o
 
     _opt_float = staticmethod(export.opt_float)
@@ -6969,14 +7003,29 @@ class PlateauWindow(QMainWindow):
         _pad = dict(zip(_shown, export.pad_names(_shown, 7.5)))
         out = []
         shown = 0
+        by_prefix = spec['options'].get('colour_by') == 'prefix'
+        groups = {}                     # name prefix -> colour
         for k, sess in enumerate(self._sessions):
             s2 = dict(sess)
             s2['title'] = self._export_name(spec['options'], k, sess)
-            if not sess.get('excluded', False):
+            s2['alpha'] = float(spec['options'].get('step_alpha', 1.0) or 1.0)
+            # step lines: the outlines also take Line width x here, as the
+            # figure's patches are not rescaled after drawing (lines are)
+            s2['line_lw'] = float(spec['options'].get('step_lw', 1.0) or 1.0)
+            s2['rect_lw'] = s2['line_lw'] * float(spec.get('line_scale', 1.0) or 1.0)
+            if not sess.get('excluded', False) and by_prefix:
+                # one colour and one legend entry per name prefix (e.g. per lab)
+                g = s2['title'].split('-', 1)[0].strip() or s2['title']
+                s2['color'] = groups.setdefault(
+                    g, spec['options'].get(f'gcol:{g}')
+                    or SAMPLE_COLORS[len(groups) % len(SAMPLE_COLORS)])
+                s2['legend_group'] = g
+            elif not sess.get('excluded', False):
                 # in a figure every drawn aliquot gets its own colour; by
                 # session number, the excluded ones used up colours and the
                 # legend showed the same colour twice
-                s2['color'] = SAMPLE_COLORS[shown % len(SAMPLE_COLORS)]
+                s2['color'] = (spec['options'].get(f'col_{k}')
+                               or SAMPLE_COLORS[shown % len(SAMPLE_COLORS)])
                 shown += 1
             if tier in ('all', 'int', 'ana', 'ext'):
                 p = sess.get('plateau')
@@ -6997,6 +7046,25 @@ class PlateauWindow(QMainWindow):
                 s2['steps_c'] = _kca_steps(sess.get('steps_c', []))
             out.append(s2)
         return out
+
+    def _stack_colour_options(self):
+        """A colour for each name prefix (e.g. each lab) and for each drawn
+        aliquot; blank (automatic) keeps the colour the figure gets now."""
+        out, groups = [], []
+        for k, sess in enumerate(self._sessions):
+            if sess.get('excluded', False):
+                continue
+            t = sess.get('title', f'Aliquot {k + 1}')
+            g = t.split('-', 1)[0].strip() or t
+            if g not in groups:
+                groups.append(g)
+            out.append(export.Option(
+                f'col_{k}', t, 'colour', '', group='Colour of each aliquot',
+                depends=('colour_by', 'aliquot'), ident=sess.get('orig_title') or t))
+        return [export.Option(f'gcol:{g}', g, 'colour', '',
+                              group='Colour of each name prefix',
+                              depends=('colour_by', 'prefix'))
+                for g in groups] + out
 
     def _export_name(self, opts, k, sess):
         """Aliquot k's name in the export: the stack table's, the experiment
@@ -7199,7 +7267,7 @@ class PlateauWindow(QMainWindow):
                 panel_layout=layout, axes_out=axes, cak_label=cak_label,
                 show_legend=bool(opts.get('show_legend', True)),
                 legend_title=self._legend_ages_title(opts),
-                legend_mono=False, gaps=self._layout_gaps(opts))
+                gaps=self._layout_gaps(opts))
         else:
             if not hasattr(self, '_exp_canvas'):
                 self._exp_canvas = PlateauCanvas()
@@ -7213,6 +7281,8 @@ class PlateauWindow(QMainWindow):
             c._show_step_labels = bool(opts.get('show_step_labels', True))
             c._show_int_age = bool(opts.get('show_int_age', True))
             c._show_err_box = bool(opts.get('show_err_box', True))
+            c._step_line_k = float(opts.get('step_lw', 1.0) or 1.0)
+            c._step_rect_k = c._step_line_k * float(spec.get('line_scale', 1.0) or 1.0)
             c._show_bracket = bool(opts.get('show_bracket', True))
             c._bracket_at = self._opt_float(spec, 'bracket_at')
             c._ymax_locked = y1 is not None
@@ -7390,7 +7460,7 @@ class PlateauWindow(QMainWindow):
                 if k == 1 and ax.get_legend() is not None:
                     ax.get_legend().remove()       # one shared legend (below)
             if lspec.get('legend') != 'off' and axs[0].get_legend() is not None:
-                if lspec['legend'] in ('below', 'above'):
+                if lspec['legend'] in ('below', 'below-full', 'above'):
                     export.place_legend(axs[0], lspec, span=True)
                 else:
                     export.place_legend(axs[0], lspec)
@@ -7438,8 +7508,7 @@ class PlateauWindow(QMainWindow):
                 extra_render=self._export_render_isochron_only,
                 extra_flag='iso_file', extra_page_flag='iso_page',
                 extra_suffix='isochron', extra_label='isochron')
-        dlg.exec_()
-        self._queue_redraw()
+        export.open_dialog(self, dlg, self._queue_redraw)
 
     # ── Export every sample ──────────────────────────────────────────────────
     def _batch_panels(self):
@@ -7478,26 +7547,30 @@ class PlateauWindow(QMainWindow):
                           True, group='Samples and output',
                           tip='Untick to write one file per sample into a folder. '
                               'PNG, SVG, EPS and TIFF always go that way.'),
-            export.Option('text_style', 'Text', 'choice', group='Text size',
+            export.Option('text_style', 'Text size', 'choice', group='Text size',
                           values=[('displayed', 'As displayed'),
                                   ('big', 'Big text, for small figures in print')],
                           tip='Big text enlarges the numbers, letters, lines and '
-                              'points by the factor below, on top of the Text × '
-                              'and Lines × above, so they stay readable when '
+                              'points by the factor below, on top of Text size × '
+                              'and Line width ×, so they stay readable when '
                               'the figure is reduced to fit a page.'),
             export.Option('big_factor', 'Big text ×', 'float', default=1.6,
                           lo=1.0, hi=3.0, step=0.1, group='Text size',
                           depends=('text_style', 'big')),
-            export.Option('cak_mode', 'Ratio panel', 'choice',
+            export.Option('cak_mode', 'Ratio panel shows', 'choice', group='Panel options',
                           default='kca' if self._kca_view() else 'cak',
                           values=[('cak', 'Ca/K'), ('kca', 'K/Ca')]),
-            export.Option('show_title', 'Title', 'bool', True),
-            export.Option('show_err_box', 'Error box', 'bool', True),
-            export.Option('show_bracket', 'Plateau bracket', 'bool', True),
+            export.Option('show_title', 'Show the title', 'bool', True,
+                          group='Title and names'),
+            export.Option('show_err_box', 'Analytical / external note (lower left)',
+                          'bool', True),
+            export.Option('show_bracket', 'Plateau bracket and age', 'bool', True),
             export.Option('show_step_labels', 'Step labels', 'bool', True),
             export.Option('show_int_age', 'Total-gas age', 'bool', True),
             export.Option('red_outside', 'Steps outside the plateau in red', 'bool',
                           True),
+            export.Option('step_lw', 'Step line width ×', 'float', 1.0, lo=0.2,
+                          hi=4.0, step=0.1, tip=self._STEP_LW_TIP),
         ]
         return out + self._layout_options() + iso
 
@@ -7639,8 +7712,7 @@ class PlateauWindow(QMainWindow):
             default_name='all_samples', batch=self._export_samples_all,
             batch_pdf_flag='batch_one_pdf', title='Export all samples',
             defaults=dict(width_cm=21.0, height_cm=24.0))
-        dlg.exec_()
-        self._queue_redraw()
+        export.open_dialog(self, dlg, self._queue_redraw)
 
     # ─── Isochron age helper ──────────────────────────────────────────────────
     def _calc_isochron_result(self, steps, is_inverse, J, lam, cfg=None):

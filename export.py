@@ -48,13 +48,15 @@ import json
 import math
 import os
 import re
+import sys
 
 from PyQt5.QtCore import Qt, QTimer, QEvent, QRectF
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton,
-    QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSpinBox, QVBoxLayout, QWidget, QListWidget,
+    QStackedWidget, QFrame, QSizePolicy, QStyle,
 )
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -66,6 +68,38 @@ import matplotlib.text as _mtext
 from arar_math import (SIMPLAR_VERSION, simplar_citation, cfg_J, cfg_monitor, monitor_age, calibration_notes, route_text,
                        edited_standards_note)
 import data_folders as dfold
+
+
+def _use_figure_font():
+    """One typeface in every figure, on screen and exported: Arial (what
+    journals ask for), else Helvetica.  DejaVu Sans, matplotlib's own font,
+    follows as fallback for any character those lack and stands in where
+    neither is installed."""
+    from matplotlib import font_manager
+    have = {f.name for f in font_manager.fontManager.ttflist}
+    first = [n for n in ('Arial', 'Helvetica') if n in have]
+    matplotlib.rcParams['font.family'] = first + ['DejaVu Sans']
+
+
+_use_figure_font()
+
+_SUPERSCRIPT_RUN = re.compile('[⁰¹²³⁴⁵⁶⁷⁸⁹]+')
+_SUPERSCRIPT_DIGITS = str.maketrans('⁰¹²³⁴⁵⁶⁷⁸⁹', '0123456789')
+
+
+def superscripts_in_figure_font(fig):
+    """Arial has ¹ ² ³ but no ⁰ or ⁴–⁹, so in ⁴⁰Ar and ³⁹Ar those digits would
+    come from the fallback font.  Each run of superscript digits is set
+    instead as a superscript in the regular text font (mathtext
+    \\mathregular), so the whole label stays in Arial."""
+    if matplotlib.rcParams['font.family'][0] == 'DejaVu Sans':
+        return                      # DejaVu Sans has all of them
+    for t in fig.findobj(_mtext.Text):
+        s = t.get_text()
+        if not s or '$' in s or not _SUPERSCRIPT_RUN.search(s):
+            continue
+        t.set_text(_SUPERSCRIPT_RUN.sub(
+            lambda m: r'$\mathregular{^{%s}}$' % m.group().translate(_SUPERSCRIPT_DIGITS), s))
 
 
 # ===========================================================================
@@ -678,7 +712,7 @@ _NUM = re.compile(r'^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]\d+)?$')
 _SECTIONS = ('CONSTANTS', 'STEP DATA', 'PLATEAU RESULTS', 'ISOCHRON RESULTS',
              'FLUX REGRESSION RESULTS', 'COMBINED PLATEAU RESULTS',
              'STACKED ISOCHRON RESULTS', 'GLS + ML COVARIANCE MATRICES',
-             'SAMPLE RESULTS', 'POINT DATA', 'POOLED RESULT', 'RAW SIGNALS',
+             'SAMPLE RESULTS', 'POINT DATA', 'COMBINED RESULT', 'RAW SIGNALS',
              'RECALCULATED AGES', 'COMBINED AGE',
              'ABOUT THIS FILE', 'CONVENTIONS', 'COLUMNS OF', 'MIXTURE')
 
@@ -890,6 +924,155 @@ LETTER_MODES = [
     ('out',  'Outside, top left'),
 ]
 
+# Figure designs.  Choosing one in the dialog sets the host's switches that
+# declare a value for it (Option(styles=...)), and the dialog draws letters and
+# legend boxes in its manner; everything stays adjustable afterwards.
+STYLES = [
+    ('simplar', 'SimplAr'),
+    ('clean',   'Clean (open symbols, no shading)'),
+]
+
+# The colour chooser's custom colours: the old default palette, then Okabe &
+# Ito's colour-blind-safe colours (Qt fills the custom grid column by column)
+CHOOSER_COLOURS = ['#1f77b4', '#d62728', '#2ca02c', '#9467bd', '#ff7f0e',
+                   '#17becf', '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22',
+                   '#0072B2', '#D55E00', '#009E73', '#CC79A7', '#E69F00', '#56B4E9']
+
+
+# names shown with the colours in the colour buttons' right-click menu
+COLOUR_NAMES = {
+    '#0072B2': 'blue', '#D55E00': 'vermillion', '#009E73': 'bluish green',
+    '#CC79A7': 'reddish purple', '#E69F00': 'orange', '#56B4E9': 'sky blue',
+    '#1f77b4': 'blue', '#d62728': 'red', '#2ca02c': 'green', '#9467bd': 'purple',
+    '#ff7f0e': 'orange', '#17becf': 'cyan', '#8c564b': 'brown', '#e377c2': 'pink',
+    '#7f7f7f': 'grey', '#bcbd22': 'olive',
+}
+
+
+def choose_colour(parent, current, title='Colour', custom=None):
+    """The colour chooser; the chosen colour as '#rrggbb', or None when
+    cancelled.  On macOS it is the system's colour panel, whose magnifier
+    takes a colour from anywhere on the screen (Qt's own 'Pick Screen Color'
+    only sees inside its own window there).  Elsewhere it is Qt's chooser,
+    with *custom* (default CHOOSER_COLOURS) as its custom colours."""
+    from PyQt5.QtWidgets import QColorDialog
+    if sys.platform == 'darwin':
+        c = QColorDialog.getColor(QColor(current or '#000000'), parent, title)
+    else:
+        for k, col in enumerate(custom or CHOOSER_COLOURS):
+            QColorDialog.setCustomColor((k % 8) * 2 + k // 8, QColor(col))
+        c = QColorDialog.getColor(QColor(current or '#000000'), parent, title,
+                                  QColorDialog.DontUseNativeDialog)
+    return c.name() if c.isValid() else None
+
+
+def colour_menu(widget, pos, pick, current='', auto=None):
+    """Right-click menu of a colour button: the Okabe & Ito and SimplAr
+    colours by their exact codes, a typed code, and Automatic when *auto*
+    is given.  pick(colour) receives the choice as '#rrggbb'."""
+    from PyQt5.QtGui import QIcon
+    from PyQt5.QtWidgets import QMenu
+
+    def swatch(c):
+        pm = QPixmap(14, 14)
+        pm.fill(QColor(c))
+        return QIcon(pm)
+
+    m = QMenu(widget)
+    for head, cols in (('Okabe & Ito (colour-blind safe)', CHOOSER_COLOURS[10:]),
+                       ('SimplAr colours', CHOOSER_COLOURS[:10])):
+        m.addAction(head).setEnabled(False)
+        for c in cols:
+            a = m.addAction(swatch(c), f'{c.upper()}   {COLOUR_NAMES.get(c, "")}')
+            a.triggered.connect(lambda _on=False, c=c: pick(QColor(c).name()))
+        m.addSeparator()
+
+    def typed():
+        t, ok = QInputDialog.getText(widget, 'Colour code',
+                                     'Colour code, e.g. #0072B2:', text=current or '')
+        if ok and QColor(t.strip()).isValid():
+            pick(QColor(t.strip()).name())
+    m.addAction('Type a colour code…', typed)
+    if auto is not None:
+        m.addAction('Automatic', auto)
+    m.exec_(widget.mapToGlobal(pos))
+
+
+class ColourButton(QPushButton):
+    """An Option of kind 'colour'.  A click opens the colour chooser (on
+    macOS the system's colour panel); right-click for exact colours, a typed
+    code, or Automatic (value '' = the colour the figure would get anyway)."""
+    from PyQt5.QtCore import pyqtSignal as _sig
+    changed = _sig()
+
+    def __init__(self, title='Colour'):
+        super().__init__()
+        self._title, self._v = title, ''
+        self.clicked.connect(self._choose)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._menu)
+        self.setToolTip('Click to choose a colour (on a Mac, the magnifier in the\n'
+                        'colour panel takes one from anywhere on the screen).\n'
+                        'Right-click: the Okabe & Ito and SimplAr colours, a typed\n'
+                        'code such as #0072B2, or Automatic.')
+        self._show()
+
+    def _menu(self, pos):
+        colour_menu(self, pos, self._take, self._v, auto=self._auto)
+
+    def _take(self, c):
+        self.set_value(c)
+        self.changed.emit()
+
+    def _auto(self):
+        self.set_value('')
+        self.changed.emit()
+
+    def value(self):
+        return self._v
+
+    def set_value(self, v):
+        self._v = v or ''
+        self._show()
+
+    def _show(self):
+        if self._v:
+            self.setText(self._v)
+            dark = QColor(self._v).lightness() < 140
+            self.setStyleSheet(f'QPushButton {{ background:{self._v}; color:'
+                               f'{"white" if dark else "black"}; }}')
+        else:
+            self.setText('Automatic')
+            self.setStyleSheet('')
+
+    def _choose(self):
+        c = choose_colour(self, self._v, self._title)
+        if c:
+            self.set_value(c)
+            self.changed.emit()
+
+
+def open_dialog(host, dlg, after=None):
+    """Show an export dialog without blocking the tool's windows, as the
+    sample colour chooser of the Age distribution window is used: a blocking
+    dialog kept Qt's 'Pick Screen Color' from reading the other windows.  One
+    dialog per tool at a time; *after* runs when it is closed."""
+    old = getattr(host, '_export_dialog', None)
+    try:
+        if old is not None and old is not dlg and old.isVisible():
+            old.close()
+    except RuntimeError:                    # already deleted by Qt
+        pass
+    dlg.setAttribute(Qt.WA_DeleteOnClose)
+    if after is not None:
+        dlg.finished.connect(lambda _r: after())
+    host._export_dialog = dlg
+    dlg.show()
+    dlg.raise_()
+    dlg.activateWindow()
+    return dlg
+
+
 LEGEND_MODES = [
     ('auto',     'As drawn'),
     ('inside',   'Inside, upper right'),
@@ -899,6 +1082,7 @@ LEGEND_MODES = [
     ('outside',  'Outside, right'),
     ('above',    'Above the plot'),
     ('below',    'Below the plot'),
+    ('below-full', 'Below the plot, full width'),
     ('off',      'No legend'),
 ]
 
@@ -918,6 +1102,7 @@ DEFAULT_SPEC = dict(
     p2_legend_xy={},    # their upper-left corner in axes fractions, per page
     transparent=False,
     letters='off',      # panel letters A, B, ... (LETTER_MODES)
+    style='simplar',    # the figure's design (STYLES); the switches it sets stay adjustable
     p2_width_cm=None,   # second page (e.g. the isochron): its own size,
     p2_height_cm=None,  # None = same as page 1
     p2_font_scale=None,     # ... and its own text / line / marker scaling
@@ -929,6 +1114,32 @@ DEFAULT_SPEC = dict(
     panels=[],          # [{'id': str, 'on': bool, 'weight': float}, ...]
     options={},         # host-declared switches, by option id
 )
+
+
+# The export dialog's sections, in the order of its side list, and the
+# section each group of options goes in (by the group's name, Option.group).
+# Groups not listed go under 'Data & look'; the options of a second page
+# (Option.page 1) have a section of their own.
+SECTIONS = [
+    ('page',   'Page & text'),
+    ('panels', 'Panels'),
+    ('look',   'Data & look'),
+    ('legend', 'Legend'),
+    ('names',  'Title & names'),
+    ('axes',   'Axes'),
+    ('iso',    'Isochron'),
+    ('page2',  'Page 2'),
+]
+GROUP_SECTION = {
+    'Text size': 'page', 'Samples and output': 'page', 'Output': 'page',
+    'Panel options': 'panels', 'Spacing': 'panels', 'Categories': 'panels',
+    'Samples': 'panels',
+    'Legend contents': 'legend',
+    'Title and names': 'names',
+    'Axis ranges': 'axes', 'Inverse isochron axes': 'axes',
+    'Normal isochron axes': 'axes',
+    'Isochron': 'iso', 'Isochron window in the age panel': 'iso',
+}
 
 
 class Panel:
@@ -955,8 +1166,10 @@ class Option:
     kind 'int'    -> whole-number spin box, lo/hi; placeholder is shown in
                      place of the lowest value (e.g. 0 = 'All')
     kind 'text'   -> line edit,     free text (titles, axis limits, names)
-    group: the box it appears in ('Contents' by default); groups are shown in
-    the order the options declare them.
+    kind 'colour' -> colour button, '#rrggbb' or '' for automatic
+    group: the box it appears in ('What is drawn' by default); groups are
+    shown in the order the options declare them, each in the section of the
+    dialog that GROUP_SECTION gives it ('Data & look' when not listed).
     depends: (option_id, value) — the row is only enabled when that option has
     that value (or, for a bool, is ticked).
     page: 0 = shown on the page-1 tab, 1 = on the page-2 tab (only used when
@@ -976,9 +1189,10 @@ class Option:
 
     def __init__(self, id, label, kind='bool', default=None, values=None,
                  lo=0.0, hi=100.0, step=1.0, depends=None, tip='',
-                 group='Contents', placeholder='', width=0, wide=False, page=0,
-                 follows=None, ident=None):
+                 group='What is drawn', placeholder='', width=0, wide=False, page=0,
+                 follows=None, ident=None, styles=None):
         self.id, self.label, self.kind = id, label, kind
+        self.styles = styles or {}      # {style: value}; other styles use the default
         self.page = page
         self.follows = follows
         self.ident = ident
@@ -1115,12 +1329,15 @@ def _merge(spec, panels, options):
                                         else 'typed')
     # per-sample fields go back to the sample they were saved for, not to
     # whichever sample now has the same position
+    # (keyed by field and sample: a sample's panel and its typed name share
+    # the sample, so by sample alone one overwrote the other)
     idents = (spec or {}).get('idents') or {}
     if idents:
-        by_ident = {idents[k]: stored[k] for k in idents if k in stored}
+        field = lambda k: re.sub(r'_\d+$', '', k)
+        by_ident = {(field(k), idents[k]): stored[k] for k in idents if k in stored}
         for o in options:
             if getattr(o, 'ident', None) is not None:
-                out['options'][o.id] = by_ident.get(o.ident, o.default)
+                out['options'][o.id] = by_ident.get((field(o.id), o.ident), o.default)
     for o in options:
         fl = getattr(o, 'follows', None)
         if fl and out['options'].get(fl[0]) in fl[1]:
@@ -1237,6 +1454,9 @@ _LEGEND_LOC = {
     'outside':   dict(loc='upper left', bbox_to_anchor=(1.01, 1.0)),
     'above':     dict(loc='lower left', bbox_to_anchor=(0.0, 1.01)),
     'below':     dict(loc='upper left', bbox_to_anchor=(0.0, -0.08)),
+    # as wide as the plot, the columns spread over it (settle_legends sets the box)
+    'below-full': dict(loc='upper left', bbox_to_anchor=(0.0, -0.08, 1.0, 0.0), mode='expand',
+                       borderaxespad=0.0),
 }
 
 
@@ -1402,8 +1622,13 @@ def add_letters(fig, spec, page=0):
     if len(panels) < 2:
         return
     size = 13 * float(page_spec(spec, page).get('font_scale') or 1.0)
+    boxed = spec.get('style') == 'clean'
+    if boxed:
+        size *= 11 / 13
     for j, ax in enumerate(panels):
         kw = dict(fontsize=size, fontweight='bold', zorder=25, clip_on=False)
+        if boxed:
+            kw.update(color='white', bbox=dict(boxstyle='square,pad=0.18', fc='black', ec='none'))
         if mode == 'out':
             ax.annotate(chr(65 + j), xy=(0, 1), xycoords='axes fraction',
                         xytext=(-4, 3), textcoords='offset points',
@@ -1413,17 +1638,103 @@ def add_letters(fig, spec, page=0):
             ax.text(x, 0.97, chr(65 + j), transform=ax.transAxes, ha=ha, va='top', **kw)
 
 
+def uniform_axes(fig, line_scale=1.0):
+    """One frame and tick style in every exported figure: each visible side
+    framed in black at one line width, ticks pointing inward on all framed
+    sides, at one length.  A side a host has hidden stays hidden; an axes
+    that shares its place with a twin keeps its colours and tick sides.
+    The frame and ticks are drawn over the data, so a curve or error bar
+    that reaches the frame does not cover it."""
+    from matplotlib.collections import Collection
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    from matplotlib.spines import Spine
+    lw = 0.8 * line_scale
+    boxes = [tuple(ax.get_position().bounds) for ax in fig.axes]
+    for ax in fig.axes:
+        if (not ax.get_visible() or not ax.axison or ax.name != 'rectilinear'
+                or getattr(ax, '_colorbar', None) is not None):
+            continue
+        twin = boxes.count(tuple(ax.get_position().bounds)) > 1
+        kw = dict(direction='in')
+        for side, sp in ax.spines.items():
+            if sp.get_visible():
+                sp.set_linewidth(lw)
+                if not twin:
+                    sp.set_edgecolor('black')
+        if not twin:
+            kw.update(top=ax.spines['top'].get_visible(),
+                      right=ax.spines['right'].get_visible())
+        ax.tick_params(which='major', length=3.5 * line_scale, width=lw, **kw)
+        ax.tick_params(which='minor', length=2.0 * line_scale, width=0.6 * line_scale, **kw)
+        top = max([2.5] + [a.get_zorder() + 0.1 for a in ax.get_children()
+                           if isinstance(a, (Line2D, Collection, Patch))
+                           and not isinstance(a, Spine) and a is not ax.patch])
+        for sp in ax.spines.values():
+            sp.set_zorder(top)
+        ax.xaxis.set_zorder(top)
+        ax.yaxis.set_zorder(top)
+
+
+# Axis labels and titles in one proportion to the tick labels in every
+# exported figure (the plateau tool's 8 / 9 / 10 pt)
+LABEL_PER_TICK, TITLE_PER_TICK = 9 / 8, 10 / 8
+
+
+def uniform_text(fig):
+    """One text hierarchy in every exported figure: each panel's axis labels
+    9/8 and its title 10/8 the size of its tick labels, and every tick label
+    of an axis at one size (a tick matplotlib adds while drawing, such as a
+    100 % tick at the top, kept its unscaled size)."""
+    found = []
+    for ax in fig.axes:
+        if (not ax.get_visible() or not ax.axison or ax.name != 'rectilinear'
+                or getattr(ax, '_colorbar', None) is not None):
+            continue
+        sizes = [t.label1.get_fontsize() for axis in (ax.xaxis, ax.yaxis)
+                 for t in axis.get_major_ticks()]
+        if not sizes:
+            continue
+        tick = max(set(sizes), key=sizes.count)
+        found.append(tick)
+        for axis in (ax.xaxis, ax.yaxis):
+            axis.set_tick_params(which='both', labelsize=tick)
+            if axis.label.get_text():
+                axis.label.set_fontsize(tick * LABEL_PER_TICK)
+        for t in (ax.title, ax._left_title, ax._right_title):
+            if t.get_text():
+                t.set_fontsize(tick * TITLE_PER_TICK)
+    if found:
+        tick = max(set(found), key=found.count)
+        for name, k in (('_suptitle', TITLE_PER_TICK), ('_supxlabel', LABEL_PER_TICK),
+                        ('_supylabel', LABEL_PER_TICK)):
+            t = getattr(fig, name, None)
+            if t is not None and t.get_text():
+                t.set_fontsize(tick * k)
+
+
 def finish_figure(fig, spec, page=0):
-    """What the dialog adds to every figure a host has drawn: the panel
+    """What the dialog adds to every figure a host has drawn: one frame and
+    tick style (uniform_axes), one text hierarchy (uniform_text), the panel
     letters, the legend text size and the legends dragged in the preview,
-    then settle_legends().  Runs once per figure, just before it is drawn for
-    the preview or saved."""
+    then settle_legends().  Runs once per figure, just before it is drawn
+    for the preview or saved."""
     if not getattr(fig, '_figexp_done', False):
         fig._figexp_done = True
+        uniform_axes(fig, float(page_spec(spec, page).get('line_scale') or 1.0))
+        uniform_text(fig)
+        superscripts_in_figure_font(fig)
         add_letters(fig, spec, page)
         f = float(page_spec(spec, page).get('legend_scale') or 1.0)
         xy = spec.get('p2_legend_xy' if page == 1 else 'legend_xy') or {}
+        square = spec.get('style') == 'clean'
+        lw = 0.6 * float(page_spec(spec, page).get('line_scale') or 1.0)
         for i, ax, lg in _legends(fig):
+            if square and lg.get_frame_on():
+                fr = lg.get_frame()
+                fr.set_boxstyle('square', pad=0)
+                fr.set_edgecolor('black'); fr.set_facecolor('white')
+                fr.set_alpha(1.0); fr.set_linewidth(lw)
             if f != 1.0:
                 for t in [*lg.get_texts(), lg.get_title()]:
                     t.set_fontsize(t.get_fontsize() * f)
@@ -1452,7 +1763,7 @@ def settle_legends(fig):
     legs = [(ax, ax.get_legend()) for ax in fig.axes]
     legs = [(ax, lg) for ax, lg in legs
             if lg is not None and getattr(lg, '_figexp_mode', None)
-            in ('below', 'above', 'outside')]
+            in ('below', 'below-full', 'above', 'outside')]
     if not legs:
         return
     renderer = getattr(fig.canvas, 'get_renderer', None)
@@ -1479,6 +1790,15 @@ def settle_legends(fig):
     for ax, lg in legs:
         pos = ax.get_window_extent(renderer)
         mode = lg._figexp_mode
+        if mode == 'below-full':
+            # from the left to the right edge of the plot (of all the plots
+            # when the legend is shared by them)
+            wins = ([a.get_window_extent(renderer) for a in fig.axes if a.get_visible()]
+                    if getattr(lg, '_figexp_span', False) else [pos])
+            (fx0, fy), (fx1, _) = to_fig.transform(
+                [(min(b.x0 for b in wins), y0 - pad), (max(b.x1 for b in wins), y0 - pad)])
+            lg.set_bbox_to_anchor((fx0, fy, fx1 - fx0, 0.0), transform=fig.transFigure)
+            continue
         if getattr(lg, '_figexp_span', False) and mode in ('below', 'above'):
             wins = [a.get_window_extent(renderer) for a in fig.axes if a.get_visible()]
             cx = 0.5 * (min(b.x0 for b in wins) + max(b.x1 for b in wins))
@@ -1678,7 +1998,7 @@ class FigureExportDialog(QDialog):
                  batch=None, batch_pdf_flag=None, defaults=None, title=None):
         super().__init__(parent)
         self.setWindowTitle(title or 'Export figure')
-        self.setMinimumSize(1150, 720)
+        self.setMinimumSize(1000, 640)
         self._key = host_key
         self._panels_decl = list(panels)
         self._options_decl = list(options)
@@ -1713,6 +2033,13 @@ class FigureExportDialog(QDialog):
         self._build_ui()
         self._spec_to_ui()
         self._building = False
+        # open as large as the controls and the preview need, within the
+        # screen (Qt would open a window at most 2/3 of the screen wide)
+        scr = QApplication.primaryScreen()
+        if scr is not None:
+            g, h = scr.availableGeometry(), self.sizeHint()
+            self.resize(min(max(h.width(), 1150), g.width() - 40),
+                        min(max(h.height(), 760), g.height() - 60))
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -1722,48 +2049,60 @@ class FigureExportDialog(QDialog):
     # ── construction ─────────────────────────────────────────────────────
     def _build_ui(self):
         root = QHBoxLayout(self)
-
-        # left: the controls, in a scroll area so small screens still work
-        side = QWidget()
-        col = QVBoxLayout(side)
-        col.setContentsMargins(0, 0, 0, 0)
-
         self._opt_widgets = {}
-        if self._extra_render is None:
-            col.addWidget(self._panels_group())
-            col.addWidget(self._page_group())
-            for g in self._option_groups():
-                col.addWidget(g)
-            col.addStretch(1)
-        else:
-            # one tab per page: page 1's panels and switches, page 2's own
-            # switches; the size / text / legend box above follows the tab
-            col.addWidget(self._page_group())
-            self.tabs = QTabWidget()
-            for pg, title in ((0, 'Page 1'), (1, f'Page 2 — {self._extra_label}')):
-                tw = QWidget()
-                tl = QVBoxLayout(tw)
-                tl.setContentsMargins(4, 4, 4, 4)
-                if pg == 0:
-                    tl.addWidget(self._panels_group())
-                for g in self._option_groups(page=pg):
-                    tl.addWidget(g)
-                tl.addStretch(1)
-                self.tabs.addTab(tw, title)
-            self.tabs.currentChanged.connect(self._on_tab)
-            col.addWidget(self.tabs, 1)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(side)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        # wide enough that nothing is ever cut off horizontally, whatever
-        # labels the host declares
-        scroll.setFixedWidth(min(760, side.sizeHint().width() + 26))
-        root.addWidget(scroll)
+        # left: presets, design and search on top; below, the settings in
+        # sections chosen from the list on the side
+        left = QWidget()
+        col = QVBoxLayout(left)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.addWidget(self._top_bar())
+        boxes = self._section_boxes()
+        self.nav = QListWidget()
+        self.stack = QStackedWidget()
+        self._sections, self._nav_keys = {}, []
+        width = 0
+        for key, title in SECTIONS:
+            if not boxes.get(key):
+                continue
+            if key == 'page2':
+                title = f'Page 2: {self._extra_label}'
+            page = QWidget()
+            lay = QVBoxLayout(page)
+            lay.setContentsMargins(4, 0, 4, 4)
+            for b in boxes[key]:
+                lay.addWidget(b)
+                for e in (b._entries or []):
+                    e['text'] += ' ' + title.lower()
+                if b._entries is None:
+                    b._text += ' ' + title.lower()
+            lay.addStretch(1)
+            sc = QScrollArea()
+            sc.setWidgetResizable(True)
+            sc.setFrameShape(QFrame.NoFrame)
+            sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            sc.setWidget(page)
+            width = max(width, page.sizeHint().width())
+            self.stack.addWidget(sc)
+            self.nav.addItem(title)
+            self._sections[key] = (title, boxes[key])
+            self._nav_keys.append(key)
+        # room for the match count shown while searching
+        self.nav.setFixedWidth(max(110, self.nav.sizeHintForColumn(0) + 30))
+        self.nav.currentRowChanged.connect(self._on_section)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.addWidget(self.nav)
+        body.addWidget(self.stack, 1)
+        col.addLayout(body, 1)
+        # wide enough that nothing is cut off horizontally, whatever labels
+        # the host declares
+        bar = self.style().pixelMetric(QStyle.PM_ScrollBarExtent)
+        self.stack.setFixedWidth(min(760, width + 30 + bar))
+        root.addWidget(left)
 
-        # right: preview + presets + buttons.  The preview is a rendered image
-        # rather than a live canvas, so the page proportions are exact.
+        # right: preview and buttons.  The preview is a rendered image rather
+        # than a live canvas, so the page proportions are exact.
         right = QVBoxLayout()
         # page switcher: only meaningful when the host supplies a second figure
         if self._extra_render is not None:
@@ -1778,7 +2117,10 @@ class FigureExportDialog(QDialog):
             right.addLayout(prow)
         self.preview = QLabel()
         self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setMinimumSize(520, 520)
+        self.preview.setMinimumSize(460, 460)
+        # the rendered image must not size the label (it would squeeze the
+        # settings when the window cannot widen)
+        self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.preview.setStyleSheet('background:#f4f4f4; border:1px solid #ddd;')
         self.preview.setToolTip('Drag a legend to move it, also outside the plot.\n'
                                 'Choose a Legend placement to put it back.')
@@ -1789,26 +2131,8 @@ class FigureExportDialog(QDialog):
 
         self.note = QLabel('')
         self.note.setStyleSheet('color:#888; font-size:11px;')
+        self.note.setWordWrap(True)         # a long note must not widen the window
         right.addWidget(self.note)
-
-        pres = QHBoxLayout()
-        pres.addWidget(QLabel('Preset:'))
-        self.preset_sel = QComboBox()
-        self.preset_sel.setMinimumWidth(180)
-        pres.addWidget(self.preset_sel, 1)
-        b_load = QPushButton('Load')
-        b_save = QPushButton('Save as…')
-        b_del = QPushButton('Delete')
-        for b in (b_load, b_save, b_del):
-            pres.addWidget(b)
-        b_load.clicked.connect(self._load_preset)
-        b_load.setToolTip('Apply the chosen preset again, e.g. after changing '
-                          'settings')
-        self.preset_sel.activated.connect(lambda _i: self._load_preset())
-        b_save.clicked.connect(self._save_preset)
-        b_del.clicked.connect(self._delete_preset)
-        right.addLayout(pres)
-        self._refresh_presets()
 
         bb = QDialogButtonBox()
         self.b_export = bb.addButton(
@@ -1821,9 +2145,175 @@ class FigureExportDialog(QDialog):
         bb.rejected.connect(self.reject)
         right.addWidget(bb)
         root.addLayout(right, 1)
+        self.nav.setCurrentRow(0)
+
+    def _top_bar(self):
+        """Preset, design and the search field, above the sections."""
+        w = QWidget()
+        g = QGridLayout(w)
+        g.setContentsMargins(0, 0, 0, 4)
+        g.setHorizontalSpacing(6)
+        g.setVerticalSpacing(4)
+
+        pres = QHBoxLayout()
+        self.preset_sel = QComboBox()
+        self.preset_sel.setMinimumWidth(180)
+        pres.addWidget(self.preset_sel, 1)
+        b_load = QPushButton('Load')
+        b_save = QPushButton('Save as…')
+        b_del = QPushButton('Delete')
+        b_imp = QPushButton('Import…')
+        b_imp.setToolTip('Add the presets in a file (presets shared by someone, or '
+                         'copied from another computer) to the presets here')
+        for b in (b_load, b_save, b_del, b_imp):
+            pres.addWidget(b)
+        b_imp.clicked.connect(self._import_presets)
+        b_load.clicked.connect(self._load_preset)
+        b_load.setToolTip('Apply the chosen preset again, e.g. after changing '
+                          'settings')
+        self.preset_sel.activated.connect(lambda _i: self._load_preset())
+        b_save.clicked.connect(self._save_preset)
+        b_del.clicked.connect(self._delete_preset)
+        g.addWidget(QLabel('Preset:'), 0, 0)
+        g.addLayout(pres, 0, 1)
+        self._refresh_presets()
+
+        row = QHBoxLayout()
+        self.cb_style = QComboBox()
+        for v, lbl in STYLES:
+            self.cb_style.addItem(lbl, v)
+        self.cb_style.setToolTip('A design to start from. It sets the switches that belong\n'
+                                 'to it (shading, symbols, error-bar caps, ...) and the look\n'
+                                 'of the panel letters and legend boxes; change anything\n'
+                                 'afterwards as usual. Saved with presets.')
+        self.cb_style.currentIndexChanged.connect(self._on_style)
+        row.addWidget(self.cb_style)
+        row.addSpacing(14)
+        row.addWidget(QLabel('Find:'))
+        self.find = QLineEdit()
+        self.find.setPlaceholderText('a setting, e.g. legend, colour, title, σ')
+        self.find.setClearButtonEnabled(True)
+        self.find.setToolTip('Shows only the settings whose name or explanation has '
+                             'these words;\nthe list on the left counts them per section.')
+        self.find.textChanged.connect(self._filter)
+        row.addWidget(self.find, 1)
+        g.addWidget(QLabel('Style:'), 1, 0)
+        g.addLayout(row, 1, 1)
+        return w
+
+    def _section_boxes(self):
+        """{section key: [box, ...]}: the dialog's own controls and the host's
+        option groups, each group in the section GROUP_SECTION gives it."""
+        out = {k: [] for k, _t in SECTIONS}
+        self._make_page_boxes()
+        out['page'] += [self._page_box, self._scale_box]
+        self._panels_box = self._panels_group()
+        if len(self._panels_decl) > 1:     # one fixed panel: nothing to set
+            out['panels'].append(self._panels_box)
+        out['legend'].append(self._legend_box)
+        two = self._extra_render is not None
+        for page in ((0, 1) if two else (None,)):
+            decl = [o for o in self._options_decl
+                    if page is None or getattr(o, 'page', 0) == page]
+            order = []
+            for o in decl:
+                if o.group not in order:
+                    order.append(o.group)
+            for name in order:
+                key = 'page2' if page == 1 else GROUP_SECTION.get(name, 'look')
+                out[key].append(self._option_box(
+                    name, [o for o in decl if o.group == name]))
+        # the panel letters head the host's panel options, or have a box
+        box = next((b for b in out['panels'] if b._entries is not None
+                    and b.title() == 'Panel options'), None)
+        e = dict(self._letters_entry, shown=True)
+        e['text'] += ' panel options'
+        if box is None:
+            out['panels'].append(self._grid_box(QGroupBox('Panel options'), [e]))
+        else:
+            box._entries.insert(0, e)
+            self._pack(box)
+        return out
+
+    def _make_page_boxes(self):
+        """Page size and file, text / line / symbol scaling, legend placement
+        and panel letters: the controls every figure has."""
+        self.sp_w = QDoubleSpinBox(); self.sp_w.setRange(3.0, 60.0)
+        self.sp_w.setSuffix(' cm'); self.sp_w.setDecimals(1)
+        self.sp_h = QDoubleSpinBox(); self.sp_h.setRange(3.0, 60.0)
+        self.sp_h.setSuffix(' cm'); self.sp_h.setDecimals(1)
+        self.sp_dpi = QSpinBox(); self.sp_dpi.setRange(72, 1200)
+        self.sp_dpi.setSingleStep(50)
+        self.sp_dpi.setToolTip('Dots per inch of PNG and TIFF files, and of anything '
+                               'drawn as an image inside a vector file.')
+        self.cb_fmt = QComboBox()
+        for v, lbl in self.FORMATS:
+            self.cb_fmt.addItem(lbl, v)
+        self.chk_transparent = QCheckBox('Transparent background')
+        self.sp_font = QDoubleSpinBox(); self.sp_font.setRange(0.4, 4.0)
+        self.sp_font.setSingleStep(0.05); self.sp_font.setDecimals(2)
+        self.sp_font.setToolTip('Multiplies every text size in the figure. '
+                                '1.0 = the size used on screen.')
+        self.sp_line = QDoubleSpinBox(); self.sp_line.setRange(0.3, 5.0)
+        self.sp_line.setSingleStep(0.1); self.sp_line.setDecimals(2)
+        self.sp_line.setToolTip('Multiplies every line width, the axes frame included.')
+        self.sp_mark = QDoubleSpinBox(); self.sp_mark.setRange(0.3, 5.0)
+        self.sp_mark.setSingleStep(0.1); self.sp_mark.setDecimals(2)
+        self.sp_mark.setToolTip('Multiplies the size of the symbols (points, markers).')
+        self.cb_leg = QComboBox()
+        for v, lbl in LEGEND_MODES:
+            self.cb_leg.addItem(lbl, v)
+        self.cb_leg.setToolTip('Where the legend goes. A legend dragged in the preview '
+                               'stays where it was put until a placement is chosen here.')
+        self.cb_let = QComboBox()
+        for v, lbl in LETTER_MODES:
+            self.cb_let.addItem(lbl, v)
+        self.cb_let.setToolTip('A, B, C, ... on the panels, top to bottom and left to right.')
+        self.sp_legcol = QSpinBox(); self.sp_legcol.setRange(1, 6)
+        self.sp_legsz = QDoubleSpinBox(); self.sp_legsz.setRange(0.3, 3.0)
+        self.sp_legsz.setSingleStep(0.05); self.sp_legsz.setDecimals(2)
+        self.sp_legsz.setToolTip('Multiplies the legend text only, on top of Text size ×.')
+        for _w in (self.sp_w, self.sp_h, self.sp_dpi, self.sp_font,
+                   self.sp_line, self.sp_mark, self.sp_legcol, self.sp_legsz):
+            _w.setFixedWidth(96)
+
+        def entry(label, w, words=''):
+            lbl = QLabel(label + ':') if label else None
+            return dict(w=w, lbl=lbl, wide=False,
+                        text=' '.join((label, w.toolTip(), words)).lower())
+
+        self._page_box = self._grid_box(QGroupBox('Page size and file'), [
+            entry('Width', self.sp_w, 'page size cm'),
+            entry('Height', self.sp_h, 'page size cm'),
+            entry('Format', self.cb_fmt, 'pdf png svg eps tiff vector file'),
+            entry('Resolution', self.sp_dpi, 'dpi'),
+            dict(w=self.chk_transparent, lbl=None, wide=False,
+                 text='transparent background file'),
+        ])
+        self._scale_box = self._grid_box(QGroupBox('Text, lines and symbols'), [
+            entry('Text size ×', self.sp_font, 'font fonts scale'),
+            entry('Line width ×', self.sp_line, 'lines thickness scale'),
+            entry('Symbol size ×', self.sp_mark, 'markers points scale'),
+        ])
+        self._legend_box = self._grid_box(QGroupBox('Placement and size'), [
+            dict(w=self.cb_leg, lbl=QLabel('Legend placement:'), wide=True,
+                 text='legend placement position where ' + self.cb_leg.toolTip().lower()),
+            entry('Legend columns', self.sp_legcol, 'legend'),
+            entry('Legend text size ×', self.sp_legsz, 'legend font'),
+        ])
+        self._letters_entry = entry('Panel letters', self.cb_let, 'labels a b c abc')
+
+        for w in (self.sp_w, self.sp_h, self.sp_font, self.sp_line,
+                  self.sp_mark, self.sp_legcol, self.sp_legsz, self.sp_dpi):
+            w.valueChanged.connect(self._ui_to_spec)
+        self.cb_fmt.currentIndexChanged.connect(self._ui_to_spec)
+        self.cb_leg.currentIndexChanged.connect(self._ui_to_spec)
+        self.cb_let.currentIndexChanged.connect(self._ui_to_spec)
+        self.chk_transparent.stateChanged.connect(self._ui_to_spec)
+        self._page_group_title()
 
     def _panels_group(self):
-        g = QGroupBox('Panels  (top to bottom)')
+        g = QGroupBox('Panels shown (top to bottom)')
         lay = QVBoxLayout(g)
         self._panel_rows = {}
         self._rows_box = QVBoxLayout()
@@ -1835,9 +2325,9 @@ class FigureExportDialog(QDialog):
         hint.setStyleSheet('color:#888; font-size:11px;')
         lay.addWidget(hint)
         self._rebuild_panel_rows()
-        # one fixed panel: nothing to switch, size or reorder, so no box
-        if len(self._panels_decl) <= 1:
-            g.setHidden(True)
+        g._entries = None                   # searched as a whole
+        g._text = ' '.join(['panels top bottom order height', hint.text()]
+                           + [d.label for d in self._panels_decl]).lower()
         return g
 
     def _rebuild_panel_rows(self):
@@ -1882,170 +2372,152 @@ class FigureExportDialog(QDialog):
             self._rows_box.addWidget(row)
             self._panel_rows[p['id']] = (chk, sp)
 
-    def _page_group(self):
-        """Page size, format and text/legend scaling, two controls per row."""
-        g = QGroupBox('Page, text and legend')
-        self._page_box = g
-        grid = QGridLayout(g)
+    def _option_box(self, name, opts):
+        """A box with the options of one group, two controls per row."""
+        entries, prev = [], ''
+        for o in opts:
+            e = self._option_entry(o)
+            words = [name, o.label, o.tip or ''] + [t for _v, t in o.values]
+            if o.label.strip().lower() == 'to':
+                words.insert(0, prev)       # 'Age from … to …' is found as one
+            prev = o.label
+            e['text'] = ' '.join(words).lower()
+            entries.append(e)
+        return self._grid_box(QGroupBox(name), entries)
+
+    def _option_entry(self, o):
+        """The control (and label) of one host option."""
+        if o.kind == 'bool':
+            w = QCheckBox(o.label)
+            w.stateChanged.connect(self._ui_to_spec)
+            lbl = None
+        elif o.kind == 'choice':
+            w = QComboBox()
+            for v, t in o.values:
+                w.addItem(t, v)
+            w.currentIndexChanged.connect(self._ui_to_spec)
+            lbl = QLabel(o.label + ':')
+        elif o.kind == 'text':
+            w = QLineEdit()
+            if o.placeholder:
+                w.setPlaceholderText(o.placeholder)
+            w.textChanged.connect(self._ui_to_spec)
+            lbl = QLabel(o.label + ':')
+        elif o.kind == 'colour':
+            w = ColourButton(o.label)
+            w.changed.connect(self._ui_to_spec)
+            lbl = QLabel(o.label + ':')
+        elif o.kind == 'int':
+            w = QSpinBox()
+            w.setRange(int(o.lo), int(o.hi))
+            if o.placeholder:
+                w.setSpecialValueText(o.placeholder)
+            w.valueChanged.connect(self._ui_to_spec)
+            lbl = QLabel(o.label + ':')
+        else:
+            w = QDoubleSpinBox()
+            w.setRange(o.lo, o.hi)
+            w.setSingleStep(o.step)
+            w.valueChanged.connect(self._ui_to_spec)
+            lbl = QLabel(o.label + ':')
+        if o.tip:
+            w.setToolTip(o.tip)
+            if lbl is not None:
+                lbl.setToolTip(o.tip)
+        if o.width:
+            w.setFixedWidth(o.width)
+        elif o.kind in ('float', 'int', 'text', 'colour') and not o.wide:
+            w.setFixedWidth(96)
+        self._opt_widgets[o.id] = (w, lbl) if lbl is not None else (w,)
+        # explicitly wide fields, and combos with long entries, get a row to
+        # themselves; everything else pairs up two per row
+        wide = o.wide or (o.kind == 'choice'
+                          and max(len(t) for _v, t in o.values) > 22)
+        return dict(w=w, lbl=lbl, wide=wide)
+
+    def _grid_box(self, box, entries):
+        grid = QGridLayout(box)
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(3)
         grid.setContentsMargins(8, 6, 8, 6)
+        grid.setColumnStretch(4, 1)         # spare width: after the controls
+        for e in entries:
+            e['shown'] = True
+            e['text'] = (e.get('text', '') + ' ' + box.title()).lower()
+        box._entries = entries
+        self._pack(box)
+        return box
 
-        self.sp_w = QDoubleSpinBox(); self.sp_w.setRange(3.0, 60.0)
-        self.sp_w.setSuffix(' cm'); self.sp_w.setDecimals(1)
-        self.sp_h = QDoubleSpinBox(); self.sp_h.setRange(3.0, 60.0)
-        self.sp_h.setSuffix(' cm'); self.sp_h.setDecimals(1)
-        self.sp_dpi = QSpinBox(); self.sp_dpi.setRange(72, 1200)
-        self.sp_dpi.setSingleStep(50)
-        self.cb_fmt = QComboBox()
-        for v, lbl in self.FORMATS:
-            self.cb_fmt.addItem(lbl, v)
-        self.chk_transparent = QCheckBox('Transparent background')
-        self.sp_font = QDoubleSpinBox(); self.sp_font.setRange(0.4, 4.0)
-        self.sp_font.setSingleStep(0.05); self.sp_font.setDecimals(2)
-        self.sp_font.setToolTip('Multiplies every text size in the figure. '
-                                '1.0 = the size used on screen.')
-        self.sp_line = QDoubleSpinBox(); self.sp_line.setRange(0.3, 5.0)
-        self.sp_line.setSingleStep(0.1); self.sp_line.setDecimals(2)
-        self.sp_mark = QDoubleSpinBox(); self.sp_mark.setRange(0.3, 5.0)
-        self.sp_mark.setSingleStep(0.1); self.sp_mark.setDecimals(2)
-        self.cb_leg = QComboBox()
-        for v, lbl in LEGEND_MODES:
-            self.cb_leg.addItem(lbl, v)
-        self.cb_let = QComboBox()
-        for v, lbl in LETTER_MODES:
-            self.cb_let.addItem(lbl, v)
-        self.cb_let.setToolTip('A, B, C, ... on the panels, top to bottom and left to right.')
-        self.sp_legcol = QSpinBox(); self.sp_legcol.setRange(1, 6)
-        self.sp_legsz = QDoubleSpinBox(); self.sp_legsz.setRange(0.3, 3.0)
-        self.sp_legsz.setSingleStep(0.05); self.sp_legsz.setDecimals(2)
-        self.sp_legsz.setToolTip('Multiplies the legend text only, on top of Text ×.')
-
-        for _w in (self.sp_w, self.sp_h, self.sp_dpi, self.sp_font,
-                   self.sp_line, self.sp_mark, self.sp_legcol, self.sp_legsz):
-            _w.setFixedWidth(96)
-        for _w in (self.cb_fmt, self.cb_leg, self.cb_let):
-            _w.setFixedWidth(150)
-        self.chk_transparent.setText('Transparent')
-        self.chk_transparent.setToolTip(
-            'No white background: the figure and plot areas are see-through in the\n'
-            'file (legend boxes stay white). A PDF viewer still shows white paper;\n'
-            'it shows on a coloured slide or poster, or in Illustrator/Inkscape.\n'
-            'The preview shows the see-through parts as a grey checkerboard.')
-        self.lbl_page = QLabel('Size of:')
-        self.lbl_page_val = QLabel('page 1')
-        rows = [('Width', self.sp_w, 'Height', self.sp_h),
-                ('Resolution', self.sp_dpi, 'Format', self.cb_fmt),
-                ('Text ×', self.sp_font, 'Lines ×', self.sp_line),
-                ('Markers ×', self.sp_mark, 'Legend cols', self.sp_legcol),
-                ('Legend', self.cb_leg, 'Legend text ×', self.sp_legsz),
-                ('Panel letters', self.cb_let, '', self.chk_transparent)]
-        for r, (l1, w1, l2, w2) in enumerate(rows):
-            grid.addWidget(QLabel(l1 + ':' if l1 else ''), r, 0)
-            grid.addWidget(w1, r, 1)
-            grid.addWidget(QLabel(l2 + ':' if l2 else ''), r, 2)
-            if w2 is not None:
-                grid.addWidget(w2, r, 3)
-        grid.setColumnStretch(1, 1)
-        grid.setColumnStretch(3, 1)
-
-        for w in (self.sp_w, self.sp_h, self.sp_font, self.sp_line,
-                  self.sp_mark, self.sp_legcol, self.sp_legsz, self.sp_dpi):
-            w.valueChanged.connect(self._ui_to_spec)
-        self.cb_fmt.currentIndexChanged.connect(self._ui_to_spec)
-        self.cb_leg.currentIndexChanged.connect(self._ui_to_spec)
-        self.cb_let.currentIndexChanged.connect(self._ui_to_spec)
-        self.chk_transparent.stateChanged.connect(self._ui_to_spec)
-        self._page_group_title()
-        return g
-
-    def _option_groups(self, page=None):
-        """One group box per option group, two controls per row (only the
-        options of *page* when given)."""
-        decl = [o for o in self._options_decl
-                if page is None or getattr(o, 'page', 0) == page]
-        order = []
-        for o in decl:
-            if o.group not in order:
-                order.append(o.group)
-        boxes = []
-        for name in order:
-            box = QGroupBox(name)
-            grid = QGridLayout(box)
-            grid.setHorizontalSpacing(6)
-            grid.setVerticalSpacing(3)
-            grid.setContentsMargins(8, 6, 8, 6)
-            row = 0
-            cell = 0
-            for o in [x for x in decl if x.group == name]:
-                if o.kind == 'bool':
-                    w = QCheckBox(o.label)
-                    w.stateChanged.connect(self._ui_to_spec)
-                    lbl = None
-                elif o.kind == 'choice':
-                    w = QComboBox()
-                    for v, t in o.values:
-                        w.addItem(t, v)
-                    w.currentIndexChanged.connect(self._ui_to_spec)
-                    lbl = QLabel(o.label + ':')
-                elif o.kind == 'text':
-                    w = QLineEdit()
-                    if o.placeholder:
-                        w.setPlaceholderText(o.placeholder)
-                    w.textChanged.connect(self._ui_to_spec)
-                    lbl = QLabel(o.label + ':')
-                elif o.kind == 'int':
-                    w = QSpinBox()
-                    w.setRange(int(o.lo), int(o.hi))
-                    if o.placeholder:
-                        w.setSpecialValueText(o.placeholder)
-                    w.valueChanged.connect(self._ui_to_spec)
-                    lbl = QLabel(o.label + ':')
-                else:
-                    w = QDoubleSpinBox()
-                    w.setRange(o.lo, o.hi)
-                    w.setSingleStep(o.step)
-                    w.valueChanged.connect(self._ui_to_spec)
-                    lbl = QLabel(o.label + ':')
-                if o.tip:
-                    w.setToolTip(o.tip)
-                    if lbl is not None:
-                        lbl.setToolTip(o.tip)
-                if o.width:
-                    w.setFixedWidth(o.width)
-                elif o.kind in ('float', 'int', 'text') and not o.wide:
-                    w.setFixedWidth(96)
-                # explicitly wide fields, and combos with long entries, get a
-                # row to themselves; everything else pairs up two per row
-                wide = o.wide or (o.kind == 'choice'
-                                  and max(len(t) for _v, t in o.values) > 22)
-                if wide:
-                    if cell % 2:
-                        row += 1
-                        cell = 0
-                    if lbl is not None:
-                        grid.addWidget(lbl, row, 0)
-                        grid.addWidget(w, row, 1, 1, 3)
-                    else:
-                        grid.addWidget(w, row, 0, 1, 4)
+    @staticmethod
+    def _pack(box):
+        """Lay out the box's controls that are shown (all of them, or the
+        ones a search found), two per row; a wide one takes a row."""
+        grid = box.layout()
+        while grid.count():
+            grid.takeAt(0)                  # the widgets stay in the box
+        row = cell = 0
+        for e in box._entries:
+            w, lbl = e['w'], e['lbl']
+            if not e['shown']:
+                for x in (w, lbl):
+                    if x is not None:
+                        x.setHidden(True)
+                continue
+            if e['wide']:
+                if cell % 2:
                     row += 1
                     cell = 0
+                if lbl is not None:
+                    grid.addWidget(lbl, row, 0)
+                    grid.addWidget(w, row, 1, 1, 4)
                 else:
-                    c = cell % 2
-                    if lbl is None:             # checkbox spans label + field
-                        grid.addWidget(w, row, c * 2, 1, 2)
-                    else:
-                        grid.addWidget(lbl, row, c * 2)
-                        grid.addWidget(w, row, c * 2 + 1)
-                    cell += 1
-                    if cell == 2:
-                        cell = 0
-                        row += 1
-                self._opt_widgets[o.id] = (w, lbl) if lbl is not None else (w,)
-            grid.setColumnStretch(1, 1)
-            grid.setColumnStretch(3, 1)
-            boxes.append(box)
-        return boxes
+                    grid.addWidget(w, row, 0, 1, 5)
+                row += 1
+                cell = 0
+            else:
+                c = cell % 2
+                if lbl is None:             # checkbox spans label + field
+                    grid.addWidget(w, row, c * 2, 1, 2)
+                else:
+                    grid.addWidget(lbl, row, c * 2)
+                    grid.addWidget(w, row, c * 2 + 1)
+                cell += 1
+                if cell == 2:
+                    cell = 0
+                    row += 1
+            for x in (w, lbl):
+                if x is not None:
+                    x.setHidden(False)
+
+    def _filter(self, text):
+        """Show only the settings whose name, explanation or box has all the
+        words typed; the side list counts what each section has left."""
+        words = text.lower().split()
+        first = None
+        for row, key in enumerate(self._nav_keys):
+            title, boxes = self._sections[key]
+            n = 0
+            for b in boxes:
+                if b._entries is None:
+                    k = int(all(x in b._text for x in words))
+                else:
+                    k = 0
+                    for e in b._entries:
+                        e['shown'] = all(x in e['text'] for x in words)
+                        k += e['shown']
+                    self._pack(b)
+                b.setVisible(k > 0)
+                n += k
+            item = self.nav.item(row)
+            item.setText(f'{title}  ({n})' if words else title)
+            on = n > 0 or not words
+            item.setFlags(item.flags() | Qt.ItemIsEnabled if on
+                          else item.flags() & ~Qt.ItemIsEnabled)
+            if on and first is None:
+                first = row
+        cur = self.nav.currentRow()
+        if first is not None and not (self.nav.item(cur).flags() & Qt.ItemIsEnabled):
+            self.nav.setCurrentRow(first)
 
     # ── state <-> widgets ────────────────────────────────────────────────
     def _spec_to_ui(self):
@@ -2058,6 +2530,7 @@ class FigureExportDialog(QDialog):
         i = self.cb_fmt.findData(s['fmt'])
         self.cb_fmt.setCurrentIndex(max(0, i))
         self.chk_transparent.setChecked(bool(s.get('transparent')))
+        self.cb_style.setCurrentIndex(max(0, self.cb_style.findData(s.get('style', 'simplar'))))
         self.cb_let.setCurrentIndex(max(0, self.cb_let.findData(s.get('letters', 'off'))))
         ps = page_spec(s, self._page)
         self.sp_font.setValue(ps['font_scale'])
@@ -2078,12 +2551,27 @@ class FigureExportDialog(QDialog):
                 w.setCurrentIndex(max(0, j))
             elif o.kind == 'text':
                 w.setText('' if v is None else str(v))
+            elif o.kind == 'colour':
+                w.set_value(v or '')
             elif o.kind == 'int':
                 w.setValue(int(v) if str(v).isdigit() else int(o.lo))
             else:
                 w.setValue(float(v))
         self._building = False
         self._sync_option_rows()
+
+    def _on_style(self, *_a):
+        """A design chosen: the switches that belong to it take its values (or
+        their defaults, for a design that names none); the rest stay as set."""
+        if self._building:
+            return
+        style = self.cb_style.currentData()
+        self.spec['style'] = style
+        for o in self._options_decl:
+            if o.styles:
+                self.spec['options'][o.id] = o.styles.get(style, o.default)
+        self._spec_to_ui()
+        self._queue()
 
     def _ui_to_spec(self, *_a):
         if self._building:
@@ -2122,7 +2610,7 @@ class FigureExportDialog(QDialog):
                 s['options'][o.id] = w.currentData()
             elif o.kind == 'text':
                 s['options'][o.id] = w.text()
-            else:
+            else:                                   # numbers and colours
                 s['options'][o.id] = w.value()
         self._apply_follows(before)
         self._sync_option_rows()
@@ -2178,16 +2666,19 @@ class FigureExportDialog(QDialog):
             self._rebuild_panel_rows()
             self._queue()
 
-    def _on_tab(self, idx):
-        if getattr(self, 'page_sel', None) is not None \
-                and self.page_sel.currentIndex() != idx:
-            self.page_sel.setCurrentIndex(idx)      # -> _on_page_sel -> _on_page
-        else:
-            self._on_page(idx)
+    def _on_section(self, row):
+        """A section chosen.  With a second page, a section that only holds
+        settings of one page shows that page in the preview."""
+        if row < 0:
+            return
+        self.stack.setCurrentIndex(row)
+        if self._extra_render is None:
+            return
+        want = {'page2': 1, 'page': None, 'legend': None}.get(self._nav_keys[row], 0)
+        if want is not None and want != self._page:
+            self.page_sel.setCurrentIndex(want)      # -> _on_page_sel -> _on_page
 
     def _on_page_sel(self, idx):
-        if getattr(self, 'tabs', None) is not None and self.tabs.currentIndex() != idx:
-            self.tabs.setCurrentIndex(idx)          # -> _on_tab
         self._on_page(idx)
 
     def _on_page(self, idx):
@@ -2215,11 +2706,14 @@ class FigureExportDialog(QDialog):
         self._queue()
 
     def _page_group_title(self):
+        """With a second page, the per-page boxes say which page they set."""
         if getattr(self, '_page_box', None) is None:
             return
-        self._page_box.setTitle(
-            'Page, text and legend' if self._extra_render is None else
-            f'Page {self._page + 1}: size, text and legend')
+        tag = '' if self._extra_render is None else f'  ·  page {self._page + 1}'
+        for b, t in ((self._page_box, 'Page size and file'),
+                     (self._scale_box, 'Text, lines and symbols'),
+                     (self._legend_box, 'Placement and size')):
+            b.setTitle(t + tag)
 
     # ── preview ──────────────────────────────────────────────────────────
     def _queue(self):
@@ -2442,6 +2936,37 @@ class FigureExportDialog(QDialog):
                                 'Could not write the preset file.')
             return
         self._refresh_presets(select=name.strip())
+
+    def _import_presets(self):
+        """Add the presets of a presets file (same layout as the presets file
+        SimplAr keeps) to this computer's; one of the same name is replaced."""
+        path, _ = dfold.get_open_file_name(self, 'Import presets', '',
+                                           'Presets (*.json);;All (*)')
+        if not path:
+            return
+        try:
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+            items = [(pres.get('kind', key), name, pres)
+                     for key, host in data.items() if isinstance(host, dict)
+                     for name, pres in (host.get('presets') or {}).items()]
+        except Exception as e:
+            QMessageBox.warning(self, 'Presets', f'Could not read the presets:\n{e}')
+            return
+        if not items:
+            QMessageBox.information(self, 'Presets', 'There are no presets in that file.')
+            return
+
+        def add(st):
+            for kind, name, pres in items:
+                st.setdefault(_preset_group(kind)[0], {}).setdefault(
+                    'presets', {})[name] = pres
+        self._store, ok = _update_store(add)
+        if not ok:
+            QMessageBox.warning(self, 'Presets', 'Could not write the preset file.')
+            return
+        self._refresh_presets()
+        QMessageBox.information(self, 'Presets', f'{len(items)} preset(s) imported.')
 
     def _delete_preset(self):
         name = self._current_preset()

@@ -360,7 +360,7 @@ def test_window():
         rows = list(csv.reader(open(os.path.join(d, 'x.csv'), encoding='utf-8-sig')))
         assert any(r and r[0] == 'MIXTURE MODEL' for r in rows)
         assert not any('Other sample' in c for r in rows for c in r), 'one sample only'
-        assert not any(r and r[0] in ('SAMPLE RESULTS', 'POOLED RESULT') for r in rows)
+        assert not any(r and r[0] in ('SAMPLE RESULTS', 'COMBINED RESULT') for r in rows)
         j = next(k for k, r in enumerate(rows) if r and r[0] == 'POINT DATA')
         assert rows[j + 1][len(w._POINT_HEADER)] == 'Most likely component'
         pts = []

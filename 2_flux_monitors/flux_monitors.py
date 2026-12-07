@@ -1484,7 +1484,7 @@ class FluxMonitorsWindow(QMainWindow):
                 values=[('all', 'All points'), ('crystal', 'By crystal'),
                         ('power', 'By step group')]))
         opts.append(export.Option(
-            'title', 'Title', 'choice',
+            'title', 'Title', 'choice', group='Title and names',
             values=[('full', 'As in the window'), ('short', 'First line only'),
                     ('none', 'No title')],
             tip='As in the window: the group, n, MSWD and p, and for the '
@@ -1680,9 +1680,9 @@ class FluxMonitorsWindow(QMainWindow):
                 put(cur[0] if lo is None else lo, cur[1] if hi is None else hi)
         panels = getattr(fig, '_panel_grid', None)
         mode = spec.get('legend', 'auto')
-        if panels and len(axes) > 1 and mode in ('below', 'above', 'outside'):
+        if panels and len(axes) > 1 and mode in ('below', 'below-full', 'above', 'outside'):
             # outside the panels: one legend for the stack, each symbol once
-            target = axes[-1] if mode == 'below' else axes[0]
+            target = axes[-1] if mode in ('below', 'below-full') else axes[0]
             export.merge_legends(axes, target)
             export.place_legend(target, spec, span=mode != 'outside')
         else:
@@ -1715,7 +1715,7 @@ class FluxMonitorsWindow(QMainWindow):
             self, 'flux_monitors', [export.Panel('plot', 'Plot', fixed=True)],
             self._export_options(), self._export_render,
             default_name=name, defaults=dict(width_cm=17.0, height_cm=11.0))
-        dlg.exec_()
+        export.open_dialog(self, dlg)
 
     def export_all_categories(self):
         """Export all categories…: one page per category (all points, by crystal
@@ -1730,7 +1730,7 @@ class FluxMonitorsWindow(QMainWindow):
             default_name='flux_monitors_all', batch=self._export_categories_all,
             batch_pdf_flag='batch_one_pdf', title='Export all categories',
             defaults=dict(width_cm=17.0, height_cm=11.0))
-        dlg.exec_()
+        export.open_dialog(self, dlg)
 
     def _export_categories_all(self, spec, path, progress):
         """Write the page of every ticked category to *path* (a PDF, or a

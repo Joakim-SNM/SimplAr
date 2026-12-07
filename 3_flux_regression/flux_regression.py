@@ -3702,7 +3702,7 @@ class FluxRegressionCalculator(QMainWindow):
             self, 'flux_regression', [export.Panel('plot', 'Plot', fixed=True)], opts,
             pw.render_into, default_name=dfold.safe_filename(f'{irr}_{page}'.replace(' ', '_')),
             defaults=dict(width_cm=17.0, height_cm=15.0))
-        dlg.exec_()
+        export.open_dialog(self, dlg)
 
     def export_results(self):
         """Export the results table and the constants behind it (.xlsx or .csv),

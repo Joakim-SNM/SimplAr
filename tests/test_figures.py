@@ -567,6 +567,245 @@ def test_isochron_batch():
         print(f'  ok  {len(pngs)} PNG file(s) written', lines[:1])
 
 
+def test_uniform_style():
+    print('One font, frame and tick style in every export')
+    import matplotlib
+    fam = matplotlib.rcParams['font.family']
+    assert fam[-1] == 'DejaVu Sans' and set(fam[:-1]) <= {'Arial', 'Helvetica'}, fam
+    print(f'  ok  font family {fam}')
+    pl = load('4_plateau_isochron/plateau_isochron.py', 'pl_style')
+    w = pl.PlateauWindow()
+    load_demo(w)
+    spec = export.default_spec(w._export_panels(), w._export_options())
+    spec['line_scale'] = 1.5
+    f = render(w, spec, 'plateau, three panels, line scale 1.5')
+    export.finish_figure(f, spec)
+    for ax in f.axes:
+        if not ax.get_visible() or not ax.axison:
+            continue
+        for side, sp in ax.spines.items():
+            if sp.get_visible():
+                assert sp.get_edgecolor()[:3] == (0.0, 0.0, 0.0), (side, sp.get_edgecolor())
+                assert abs(sp.get_linewidth() - 1.2) < 1e-9, (side, sp.get_linewidth())
+        t = ax.yaxis.get_major_ticks()[0]
+        assert t._tickdir == 'in' and abs(t.tick1line.get_markersize() - 5.25) < 1e-9
+        assert t.tick2line.get_visible() == ax.spines['right'].get_visible()
+    print('  ok  black frame, inward ticks on every framed side, lengths follow line scale')
+
+
+def test_full_width_legend_and_import():
+    print('Legend below at full width; presets imported from a file')
+    import json
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    pp = load('5_age_distribution/age_distribution.py', 'pp_full')
+    R, sR, _F, _sF = load_ratios()
+    w = pp.ProbabilityWindow()
+    for sm in list(w.samples):
+        w.remove_sample(sm)
+    for nm, sl in (('A', slice(0, 20)), ('B', slice(20, None))):
+        s = w.add_sample(); s.name = nm; s.input_mode = 'ratio'; s.reject = 'none'
+        s.j_cfg.update(CFG_R)
+        s.r_vals = np.array(R[sl]); s.r_uncs = np.array(sR[sl]); s.recompute()
+    spec = export.default_spec(w._export_panels(), w._export_options())
+    spec.update(legend='below-full', legend_cols=2)
+    spec['options']['split'] = True
+    f = render(w, spec, 'two panels, legend below at full width')
+    export.finish_figure(f, spec)
+    cv = FigureCanvasAgg(f); cv.draw()          # the legend takes its width when drawn
+    r = cv.get_renderer()
+    ax = [a for a in f.axes if a.get_legend() is not None][0]
+    lb, ab = ax.get_legend().get_window_extent(r), ax.get_window_extent(r)
+    assert abs(lb.x0 - ab.x0) < 2 and abs(lb.x1 - ab.x1) < 2, (lb, ab)
+    assert lb.y1 < ab.y0, (lb, ab)
+    print('  ok  the legend spans the plot, under it')
+    path = os.path.join(tempfile.mkdtemp(), 'shared presets.json')
+    with open(path, 'w', encoding='utf-8') as fh:
+        json.dump({'ageprob': {'presets': {'_selftest import': dict(copy.deepcopy(spec),
+                                                                    kind='ageprob')}}}, fh)
+    dlg = export.FigureExportDialog(w, 'ageprob', w._export_panels(),
+                                    w._export_options(), w._export_render)
+    get, info = export.dfold.get_open_file_name, export.QMessageBox.information
+    try:
+        export.dfold.get_open_file_name = lambda *a, **k: (path, '')
+        export.QMessageBox.information = staticmethod(lambda *a, **k: 0)
+        dlg._import_presets()
+    finally:
+        export.dfold.get_open_file_name, export.QMessageBox.information = get, info
+    i = dlg.preset_sel.findData('_selftest import')
+    assert i >= 0
+    dlg.preset_sel.setCurrentIndex(i); dlg.preset_sel.activated.emit(i)
+    assert dlg.spec['legend'] == 'below-full'
+    st = export._load_store()
+    st['ageprob']['presets'].pop('_selftest import', None)
+    export._save_store(st)
+    print('  ok  a preset imported from a file is offered and applies')
+
+
+def test_preset_per_sample_fields():
+    """A sample's panel and its typed name both come back to that sample
+    (they share the sample, and one used to overwrite the other)."""
+    opts = []
+    for k, nm in enumerate(('A', 'B')):
+        for fid, val in (('panel', '1'), ('name', '')):
+            o = export.Option(f'{fid}_{k}', fid, 'text', val)
+            o.ident = nm
+            opts.append(o)
+    spec = export.default_spec([], opts)
+    spec['options'].update(panel_0='1', panel_1='2', name_0='Lab A', name_1='Lab B')
+    pres = copy.deepcopy(spec)
+    pres['idents'] = {o.id: o.ident for o in opts}
+    for o in opts:                        # the samples now in reverse order
+        o.ident = 'B' if o.ident == 'A' else 'A'
+    back = export._merge(pres, [], opts)['options']
+    assert (back['panel_0'], back['name_0'], back['panel_1'], back['name_1']) == \
+        ('2', 'Lab B', '1', 'Lab A'), back
+    print('  ok  per-sample panel and name return to their own sample')
+
+
+def test_text_hierarchy():
+    """Axis labels 9/8 and titles 10/8 of the tick labels, and a tick added
+    while drawing (the 100 at the top) the size of the others."""
+    f = Figure(figsize=(4, 3))
+    ax = f.add_subplot(111)
+    ax.plot([0, 1], [0, 1])
+    ax.set_xlabel('Age (Ma)', fontsize=14)
+    ax.set_title('Title', fontsize=7)
+    ax.tick_params(labelsize=10)
+    export.scale_text(f, font_scale=0.8)
+    ax.set_ylim(0, 1.15)                  # adds ticks after the text was scaled
+    export.uniform_text(f)
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    FigureCanvasAgg(f).draw()
+    sizes = {round(t.label1.get_fontsize(), 3) for t in ax.yaxis.get_major_ticks()}
+    assert sizes == {8.0}, sizes
+    assert abs(ax.xaxis.label.get_fontsize() - 9.0) < 1e-9, ax.xaxis.label.get_fontsize()
+    assert abs(ax.title.get_fontsize() - 10.0) < 1e-9, ax.title.get_fontsize()
+    print('  ok  one text hierarchy; ticks added while drawing keep the size')
+
+
+def test_style_selector():
+    """Choosing the Clean design sets the switches that belong to it and gives
+    open symbols without end caps, a dashed pooled curve, square legend boxes
+    and boxed letters; going back to SimplAr restores them."""
+    print('Style selector: SimplAr and Clean')
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    pp = load('5_age_distribution/age_distribution.py', 'pp_style')
+    R, sR, _F, _sF = load_ratios()
+    w = pp.ProbabilityWindow()
+    for sm in list(w.samples):
+        w.remove_sample(sm)
+    for nm, sl in (('A', slice(0, 20)), ('B', slice(20, None))):
+        s = w.add_sample(); s.name = nm; s.input_mode = 'ratio'; s.reject = 'nmad'
+        s.j_cfg.update(CFG_R)
+        s.r_vals = np.array(R[sl]); s.r_uncs = np.array(sR[sl]); s.recompute()
+    w.pool_on = True
+    dlg = export.FigureExportDialog(w, 'ageprob', w._export_panels(),
+                                    w._export_options(), w._export_render)
+    o = dlg.spec['options']
+    o['title'] = 'kept'
+    dlg.cb_style.setCurrentIndex(dlg.cb_style.findData('clean'))
+    assert dlg.spec['style'] == 'clean'
+    assert (o['fill'], o['dashed'], o['wm'], o['wm_band'], o['marks'], o['caps'], o['thin'], o['pool_dash']) == \
+        (False, False, True, False, 'open', False, True, True), o
+    assert o['title'] == 'kept', o['title']          # switches outside the design stay
+    spec = copy.deepcopy(dlg.spec)
+    spec.update(letters='tl'); spec['options']['split'] = True
+    f = render(w, spec, 'Clean design')
+    export.finish_figure(f, spec)
+    FigureCanvasAgg(f).draw()
+    from matplotlib.container import ErrorbarContainer
+    ebs = [c for a in f.axes for c in a.containers if isinstance(c, ErrorbarContainer)]
+    assert ebs and all(len(c.lines[1]) == 0 for c in ebs), 'end caps drawn'
+    faces = {str(c.lines[0].get_markerfacecolor()) for c in ebs}
+    assert 'white' in faces or '(1.0, 1.0, 1.0, 1.0)' in faces, faces
+    lg = [a.get_legend() for a in f.axes if a.get_legend() is not None]
+    assert lg and type(lg[0].get_frame().get_boxstyle()).__name__ == 'Square', lg
+    assert any(ln.get_linestyle() == '--' for a in f.axes for ln in a.lines), 'no dashed pooled curve'
+    wm = [ln for a in f.axes for ln in a.lines
+          if ln.get_linestyle() != 'None' and len(set(np.atleast_1d(ln.get_xdata()))) == 1]
+    assert wm and all(ln.get_linestyle() == '-' for ln in wm), 'weighted-mean lines'
+    assert not [p for a in f.axes for p in a.patches if p.get_alpha() in (0.07, 0.08)], 'bands drawn'
+    letters = [t for a in f.axes for t in a.texts if t.get_text() in ('A', 'B')]
+    assert letters and all(t.get_bbox_patch() is not None for t in letters), letters
+    print('  ok  Clean: open symbols, no caps, dashed pooled curve, square legends, boxed letters')
+    dlg.cb_style.setCurrentIndex(dlg.cb_style.findData('simplar'))
+    assert (o['fill'], o['marks'], o['caps'], o['thin'], o['pool_dash']) == \
+        (True, 'filled', True, False, False), o
+    print('  ok  back to SimplAr: its switches restored')
+    dlg.close()
+
+
+def test_dialog_sections_and_search():
+    print('Dialog: settings in sections, found by searching')
+    from PyQt5.QtCore import Qt
+    pl = load('4_plateau_isochron/plateau_isochron.py', 'pl_sec')
+    w = pl.PlateauWindow(); load_demo(w)
+    dlg = export.FigureExportDialog(
+        w, '_selftest2', w._export_panels(), w._export_options(),
+        w._export_render, default_name='demo',
+        extra_render=w._export_render_isochron_only,
+        extra_flag='iso_file', extra_page_flag='iso_page',
+        extra_suffix='isochron', extra_label='isochron')
+    dlg.show(); app.processEvents()
+    names = [dlg.nav.item(i).text() for i in range(dlg.nav.count())]
+    assert names == ['Page & text', 'Panels', 'Data & look', 'Legend', 'Title & names',
+                     'Axes', 'Isochron', 'Page 2: isochron'], names
+
+    def section(oid):
+        wd = dlg._opt_widgets[oid][0]
+        return next(t for t, bs in dlg._sections.values()
+                    for b in bs if b._entries and any(e['w'] is wd for e in b._entries))
+    want = dict(cak_mode='Panels', gap_spec='Panels', show_err_box='Data & look',
+                show_title='Title & names', title='Title & names', y_min='Axes',
+                iso_inset='Isochron', iso_type='Page 2: isochron',
+                iso_page='Page 2: isochron')
+    assert {k: section(k) for k in want} == want, {k: section(k) for k in want}
+    # a page-2 section shows page 2; a page-1 section page 1; Page & text the page in view
+    row = names.index
+    dlg.nav.setCurrentRow(row('Page 2: isochron')); app.processEvents()
+    assert dlg._page == 1 and dlg.page_sel.currentIndex() == 1
+    dlg.nav.setCurrentRow(row('Page & text')); app.processEvents()
+    assert dlg._page == 1 and 'page 2' in dlg._page_box.title()
+    dlg.nav.setCurrentRow(row('Axes')); app.processEvents()
+    assert dlg._page == 0
+    # searching: only what matches stays, the side list counts it per section
+    dlg.nav.setCurrentRow(row('Axes'))
+    dlg.find.setText('external note'); app.processEvents()
+    shown = [e['w'] for _t, bs in dlg._sections.values() for b in bs
+             if b._entries for e in b._entries if e['shown']]
+    assert shown == [dlg._opt_widgets['show_err_box'][0]], shown
+    assert dlg.nav.currentRow() == row('Data & look')
+    assert dlg.nav.item(row('Data & look')).text() == 'Data & look  (1)'
+    assert not dlg.nav.item(row('Axes')).flags() & Qt.ItemIsEnabled
+    dlg.find.setText('legend'); app.processEvents()
+    assert dlg.nav.item(row('Legend')).flags() & Qt.ItemIsEnabled
+    assert not dlg.sp_legsz.isHidden() and dlg.sp_w.isHidden()
+    dlg.find.setText(''); app.processEvents()
+    assert [dlg.nav.item(i).text() for i in range(dlg.nav.count())] == names
+    assert all(e['shown'] for _t, bs in dlg._sections.values() for b in bs
+               if b._entries for e in b._entries)
+    # the settings still drive the figure
+    dlg._opt_widgets['show_err_box'][0].setChecked(False); app.processEvents()
+    assert dlg.spec['options']['show_err_box'] is False
+    dlg.close()
+    # step lines of a single sample: Step line width x, and Line width x
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Rectangle
+
+    def widths(step=1.0, lines=1.0):
+        sp = export.default_spec(w._export_panels(), w._export_options())
+        sp['options']['step_lw'], sp['line_scale'] = step, lines
+        f = Figure(figsize=export.figsize(sp))
+        w._export_render(f, sp)
+        return sorted({round(r.get_linewidth(), 3) for a in f.axes for r in a.patches
+                       if isinstance(r, Rectangle) and r.get_linewidth() > 0})
+    base = widths()
+    assert base and widths(step=2.0) == [2 * x for x in base], (base, widths(step=2.0))
+    assert widths(lines=1.5) == [round(1.5 * x, 3) for x in base]
+    print('  ok  sections hold their settings, switch the preview page, and the '
+          'search finds settings by name')
+
+
 if __name__ == '__main__':
     test_plateau()
     test_probability()
@@ -578,4 +817,10 @@ if __name__ == '__main__':
     test_isochron_spread()
     test_page_switcher_and_range()
     test_probability_names_and_ranges()
+    test_uniform_style()
+    test_full_width_legend_and_import()
+    test_preset_per_sample_fields()
+    test_text_hierarchy()
+    test_style_selector()
+    test_dialog_sections_and_search()
     print('ALL PASSED')

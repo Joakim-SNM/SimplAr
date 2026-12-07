@@ -527,7 +527,7 @@ def build_about_html(base_dir):
       <li><a href="#plateau"><b>Plateau &amp; isochron</b></a> calculates plateau and
           isochron ages of step-heating runs, and combined ages of several aliquots.</li>
       <li><a href="#prob"><b>Age distribution</b></a> draws probability density plots,
-          calculates weighted means and pooled ages of many analyses or samples, and
+          calculates weighted means and combined ages of many analyses or samples, and
           fits mixture models.</li>
       <li><a href="#recalc"><b>Recalculator and age combiner</b></a> recalculates
           published ages to another calibration and combines them.</li>
@@ -718,7 +718,7 @@ def build_about_html(base_dir):
     poorly known and both methods tend to understate the uncertainty.</p>
 
     <p>For stacked step-heating aliquots, GLS + ML combines the plateau ages of the
-    aliquots (n = aliquots). WM + √MSWD does the same by default, or pools every step in
+    aliquots (n = aliquots). WM + √MSWD does the same by default, or combines every step in
     ratio space (n = steps). When the aliquots disagree beyond analytical error, use
     n = aliquots. The steps of one aliquot share that aliquot's offset, and treating them
     as independent understates the uncertainty, more so the more steps there are.</p>
@@ -970,13 +970,13 @@ def build_about_html(base_dir):
     methods are those of Section&nbsp;4.</p>
     <ul>
       <li><b>WM + √MSWD</b> works on the plateau ages of the aliquots (n = aliquots, the
-          default), or normalises all steps to one J and pools them in ratio space
+          default), or normalises all steps to one J and combines them in ratio space
           (n = steps).</li>
       <li><b>GLS + ML</b> works on the plateau ages with the full covariance and
           &omega;<sup>2</sup> (n = aliquots). It is the better choice when the aliquots
           disagree beyond analytical error and their errors differ widely.</li>
     </ul>
-    <p>With n = aliquots both use the same J correlation and give the same age as pooling
+    <p>With n = aliquots both use the same J correlation and give the same age as combining
     the aliquots in Age distribution.</p>
 
     <h3>Isochrons</h3>
@@ -999,7 +999,7 @@ def build_about_html(base_dir):
     <h2>9. Age distribution</h2>
 
     <p>For a population of single-crystal or single-aliquot ages. It shows the ranked
-    ages with a probability density curve, a weighted mean of each sample, pooled ages of
+    ages with a probability density curve, a weighted mean of each sample, combined ages of
     several samples, and mixture and minimum-age models.</p>
 
     """ + F('prob_plot.png',
@@ -1019,7 +1019,7 @@ def build_about_html(base_dir):
     in several laboratories or irradiations), each with its own k; every sample keeps
     its own J and weighted mean.</p>
 
-    <h3>Pooling samples</h3>
+    <h3>Combining samples</h3>
     <p>The sample ages are combined with the methods of Section&nbsp;4. The covariance
     between the ages of samples i and j is</p>
     """ + E(r'\Sigma_{ij} = a_{i}^{2}\,\delta_{ij} + \rho^{\mathrm{pos}}_{ij}\,p_{i} p_{j} + \sum_{k} c_{ik}\,c_{jk}') + \

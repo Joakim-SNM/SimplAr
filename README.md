@@ -21,7 +21,7 @@ In the order they are used (generally):
    uncertainties, and writes a `.jflux` file.
 4. **Plateau & isochron**: step-heating age spectra, plateau and isochron ages, and
    the combination of several aliquots (stack mode).
-5. **Age distribution**: probability density plots, pooled ages of many analyses or
+5. **Age distribution**: probability density plots, combined ages of many analyses or
    samples, and mixture and minimum-age models.
 6. **Recalculator and age combiner**: recasts published ages to another calibration
    (any monitor) with the external error of the new calibration, and combines ages published on different calibrations.
