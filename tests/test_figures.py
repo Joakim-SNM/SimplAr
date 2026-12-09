@@ -808,7 +808,7 @@ def test_dialog_sections_and_search():
 
 def test_file_is_the_size_set():
     print('Export: the file is exactly the Width x Height set')
-    from pypdf import PdfReader
+    import re
     from PIL import Image
     pl = load('4_plateau_isochron/plateau_isochron.py', 'pl_size')
     w = pl.PlateauWindow()
@@ -823,15 +823,18 @@ def test_file_is_the_size_set():
         path = os.path.join(d, f'f.{fmt}')
         assert export.save_figure(fig, path, sp), (wcm, hcm, 'did not fit')
         if fmt == 'pdf':
-            b = PdfReader(path).pages[0].mediabox
-            got = float(b.width) / 72 * 2.54, float(b.height) / 72 * 2.54
+            # the page size as matplotlib writes it, read without a PDF library
+            # (pypdf is not among the requirements)
+            box = re.search(rb'/MediaBox\s*\[\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)',
+                            open(path, 'rb').read())
+            x0, y0, x1, y1 = (float(v) for v in box.groups())
+            got = (x1 - x0) / 72 * 2.54, (y1 - y0) / 72 * 2.54
             tol = 0.001
         elif fmt == 'png':
             im = Image.open(path)
             got = im.width / 300 * 2.54, im.height / 300 * 2.54
             tol = 2.54 / 300 / 2 + 1e-9          # half a pixel
         else:
-            import re
             head = open(path, encoding='utf8').read(2000)
             pt = [float(v) for v in re.search(r'width="([\d.]+)pt" height="([\d.]+)pt"', head).groups()]
             got = pt[0] / 72 * 2.54, pt[1] / 72 * 2.54
