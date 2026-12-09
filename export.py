@@ -91,21 +91,57 @@ _use_figure_font()
 
 _SUPERSCRIPT_RUN = re.compile('[⁰¹²³⁴⁵⁶⁷⁸⁹]+')
 _SUPERSCRIPT_DIGITS = str.maketrans('⁰¹²³⁴⁵⁶⁷⁸⁹', '0123456789')
+_SUBSCRIPT_RUN = re.compile('[₀₁₂₃₄₅₆₇₈₉]+')
+_SUBSCRIPT_DIGITS = str.maketrans('₀₁₂₃₄₅₆₇₈₉', '0123456789')
+# Spaces Arial lacks, as mathtext spaces (width in em)
+_MATH_SPACES = {'\u00a0': ' ', '\u2009': r'$\hspace{0.17}$',
+                '\u202f': r'$\hspace{0.17}$', '\u200a': r'$\hspace{0.08}$'}
+_FONT_CHARS = {}
+
+
+def _font_chars(family):
+    """The characters the figure font has (cached per family)."""
+    if family not in _FONT_CHARS:
+        from matplotlib import font_manager
+        try:
+            path = font_manager.findfont(font_manager.FontProperties(family=family),
+                                         fallback_to_default=False)
+            _FONT_CHARS[family] = set(font_manager.get_font(path).get_charmap())
+        except Exception:
+            _FONT_CHARS[family] = None
+    return _FONT_CHARS[family]
 
 
 def superscripts_in_figure_font(fig):
     """Arial has ¹ ² ³ but no ⁰ or ⁴–⁹, so in ⁴⁰Ar and ³⁹Ar those digits would
     come from the fallback font.  Each run of superscript digits is set
     instead as a superscript in the regular text font (mathtext
-    \\mathregular), so the whole label stays in Arial."""
-    if matplotlib.rcParams['font.family'][0] == 'DejaVu Sans':
+    \\mathregular), so the whole label stays in Arial.
+
+    The label then is mathtext, and mathtext has no fallback font: a
+    character Arial lacks comes out as ¤.  So in the same label subscript
+    digits (the ₀ of ⁴⁰Ar/³⁶Ar₀) become \\mathregular subscripts and the
+    narrow, thin and hair spaces become mathtext spaces.  A label that would
+    still hold a character Arial lacks is left as it was: its superscripts
+    then come from the fallback font, as on screen."""
+    family = matplotlib.rcParams['font.family'][0]
+    if family == 'DejaVu Sans':
         return                      # DejaVu Sans has all of them
+    have = _font_chars(family)
     for t in fig.findobj(_mtext.Text):
         s = t.get_text()
         if not s or '$' in s or not _SUPERSCRIPT_RUN.search(s):
             continue
-        t.set_text(_SUPERSCRIPT_RUN.sub(
-            lambda m: r'$\mathregular{^{%s}}$' % m.group().translate(_SUPERSCRIPT_DIGITS), s))
+        s = _SUPERSCRIPT_RUN.sub(
+            lambda m: r'$\mathregular{^{%s}}$' % m.group().translate(_SUPERSCRIPT_DIGITS), s)
+        s = _SUBSCRIPT_RUN.sub(
+            lambda m: r'$\mathregular{_{%s}}$' % m.group().translate(_SUBSCRIPT_DIGITS), s)
+        for ch, rep in _MATH_SPACES.items():
+            s = s.replace(ch, rep)
+        plain = re.sub(r'\$[^$]*\$', '', s)
+        if have is not None and any(ord(c) not in have for c in plain if c not in '\n\t'):
+            continue
+        t.set_text(s)
 
 
 # ===========================================================================
@@ -1680,6 +1716,15 @@ def uniform_axes(fig, line_scale=1.0):
             sp.set_zorder(top)
         ax.xaxis.set_zorder(top)
         ax.yaxis.set_zorder(top)
+        # The axis carries the grid lines, so text and legends in the panel
+        # go above it: no grid line or tick runs through a statistics box,
+        # a label or a legend.
+        for t in ax.texts:
+            if t.get_zorder() <= top:
+                t.set_zorder(top + 0.1)
+        lg = ax.get_legend()
+        if lg is not None and lg.get_zorder() <= top:
+            lg.set_zorder(top + 0.2)
 
 
 # Axis labels and titles in one proportion to the tick labels in every
@@ -1850,9 +1895,8 @@ def fixed_frame(fig, spec, has_title=False):
     legend (below or beside the plot) or wider tick labels shrink the diagram.
     These margins (points, grown with the text size) depend on the settings
     alone, so two figures with the same settings get frames of exactly the
-    same size.  A legend outside the frame, or a label that needs more room,
-    still goes in the file: the export crops to the drawing, so it extends
-    the file instead of squeezing the plot."""
+    same size.  The export then fits the canvas so the file is exactly the
+    page size (fit_to_page), which grows or shrinks the plot a little."""
     fs = float(spec.get('font_scale', 1.0) or 1.0)
     w_pt, h_pt = (float(v) * 72.0 for v in fig.get_size_inches())
     left, bottom = 20.0 + 26.0 * fs, 19.0 + 21.0 * fs
@@ -1889,14 +1933,115 @@ def page_spec(spec, page):
 EDITABLE_TEXT = {'pdf.fonttype': 42, 'ps.fonttype': 42}
 
 
+PAD_IN = 0.05     # white margin round the drawing in the file, inches
+
+
+def fit_to_page(fig, spec, page=0):
+    """Make the file exactly the Width × Height set in the dialog.
+
+    The host lays the figure out on a canvas of that size, but tick labels,
+    axis titles and legends outside the plot reach past the plot frame by a
+    fixed number of points, so cropping to the drawing gave a file of
+    another size.  Here the canvas is resized (text keeps its size; the plot
+    frame grows or shrinks) until the drawing plus PAD_IN all round is the
+    page, placing legends outside the plot again at each size.
+
+    Returns (box, fits): the box to save (inches, for bbox_inches) and
+    whether it is the page.  When the text and legends alone need more room
+    than the page, that side of the box is the drawing itself, so nothing
+    is cut off; the box is stored on the figure for the preview."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.transforms import Bbox
+    want_w, want_h = (v * CM for v in page_size_cm(spec, page))
+    smallest = 2.0 * CM                       # as figsize()
+    if not isinstance(fig.canvas, FigureCanvasAgg):
+        FigureCanvasAgg(fig)
+    tol = 0.0005                              # inches (about 0.01 mm)
+
+    def measure():
+        tb = fig.get_tightbbox(fig.canvas.get_renderer())
+        return tb, tb.width + 2 * PAD_IN, tb.height + 2 * PAD_IN
+    tb, fw, fh = measure()
+    prev = None
+    for _ in range(12):
+        ew, eh = want_w - fw, want_h - fh
+        if abs(ew) < tol and abs(eh) < tol:
+            break
+        w, h = fig.get_size_inches()
+        # file size per canvas size (below 1: the frame is part of the
+        # canvas); secant from the step before, 1 on the first step
+        kw = kh = 1.0
+        if prev is not None:
+            pw, ph, pfw, pfh = prev
+            if abs(w - pw) > 1e-6:
+                kw = min(1.5, max(0.2, (fw - pfw) / (w - pw)))
+            if abs(h - ph) > 1e-6:
+                kh = min(1.5, max(0.2, (fh - pfh) / (h - ph)))
+        prev = (w, h, fw, fh)
+        nw, nh = max(smallest, w + ew / kw), max(smallest, h + eh / kh)
+        if abs(nw - w) < 1e-6 and abs(nh - h) < 1e-6:
+            break                             # already the smallest canvas
+        fig.set_size_inches(nw, nh, forward=False)
+        settle_legends(fig)
+        tb, fw, fh = measure()
+    fit_w, fit_h = fw <= want_w + 0.002, fh <= want_h + 0.002
+    bw, bh = (want_w if fit_w else fw), (want_h if fit_h else fh)
+    box = Bbox.from_bounds(tb.x0 - (bw - tb.width) / 2,
+                           tb.y0 - (bh - tb.height) / 2, bw, bh)
+    fig._figexp_box = box
+    return box, (fit_w and fit_h)
+
+
+def labels_overlap(fig):
+    """True when axis titles, panel titles or legends run into each other:
+    the page is then too small for the text, as the preview note says."""
+    r = fig.canvas.get_renderer()
+    boxes = []
+    for ax in fig.axes:
+        if not ax.get_visible():
+            continue
+        for t in (ax.xaxis.label, ax.yaxis.label, ax.title):
+            if t.get_visible() and t.get_text().strip():
+                boxes.append(t.get_window_extent(r))
+        lg = ax.get_legend()
+        if lg is not None and lg.get_visible():
+            boxes.append(lg.get_window_extent(r))
+    st = getattr(fig, '_suptitle', None)
+    if st is not None and st.get_visible() and st.get_text().strip():
+        boxes.append(st.get_window_extent(r))
+    slack = fig.dpi / 72.0                    # touching by under a point is fine
+    for i, a in enumerate(boxes):
+        for b in boxes[:i]:
+            if (min(a.x1, b.x1) - max(a.x0, b.x0) > slack
+                    and min(a.y1, b.y1) - max(a.y0, b.y0) > slack):
+                return True
+    return False
+
+
+def _whole_pixels(box, dpi):
+    """*box* rounded to whole pixels: matplotlib truncates the pixel size,
+    which made a PNG or TIFF up to a pixel narrower than the size set."""
+    from matplotlib.transforms import Bbox
+    w = (round(box.width * dpi) + 0.5) / dpi
+    h = (round(box.height * dpi) + 0.5) / dpi
+    return Bbox.from_bounds(box.x0 - (w - box.width) / 2,
+                            box.y0 - (h - box.height) / 2, w, h)
+
+
 def save_figure(fig, path, spec, page=0):
-    """Write *fig* using the spec's dpi / transparency."""
+    """Write *fig* at exactly the page size, with the spec's dpi /
+    transparency.  Returns False when the drawing did not fit the page."""
     finish_figure(fig, spec, page)
+    box, fits = fit_to_page(fig, spec, page)
+    dpi = int(spec.get('dpi', 1200))
+    if os.path.splitext(path)[1].lower() in ('.png', '.tif', '.tiff', '.jpg', '.jpeg'):
+        box = _whole_pixels(box, dpi)
     with matplotlib.rc_context(EDITABLE_TEXT):
-        fig.savefig(path, dpi=int(spec.get('dpi', 1200)),
+        fig.savefig(path, dpi=dpi,
                     facecolor='none' if spec.get('transparent') else 'white',
                     edgecolor='none', transparent=bool(spec.get('transparent')),
-                    bbox_inches='tight', pad_inches=0.05)
+                    bbox_inches=box)
+    return fits
 
 
 def write_pages(path, spec, items, progress, one_pdf):
@@ -1926,10 +2071,11 @@ def write_pages(path, spec, items, progress, one_pdf):
                 fig, s2 = got
                 if pdf is not None:
                     finish_figure(fig, s2)
+                    box, _fits = fit_to_page(fig, s2)
                     tr = bool(s2.get('transparent'))
                     pdf.savefig(fig, dpi=int(s2.get('dpi', 1200)),
                                 facecolor='none' if tr else 'white', transparent=tr,
-                                bbox_inches='tight', pad_inches=0.05)
+                                bbox_inches=box)
                     pages += 1
                 else:
                     base = re.sub(r'[^\w.+-]+', '_', str(name)).strip('_') or f'page_{i + 1}'
@@ -2758,16 +2904,17 @@ class FigureExportDialog(QDialog):
                     fontsize=9, color='#c0392b', wrap=True)
             self.note.setText('')
             ok = False
-        # go through the same save path as the export, so the preview shows the
-        # real margins (bbox_inches='tight') rather than the raw canvas
+        # go through the same save path as the export, so the preview shows
+        # the file as it will be written (fitted to the page size)
         FigureCanvasAgg(fig)
         finish_figure(fig, self.spec, 1 if second else 0)
+        fbox, fits = fit_to_page(fig, self.spec, 1 if second else 0)
         if ok:
-            self.note.setText(self._size_note(fig, w_in, h_in) + extra_note)
+            self.note.setText(self._size_note(fig, fbox, fits) + extra_note)
         buf = io.BytesIO()
         tr = bool(self.spec.get('transparent'))
         fig.savefig(buf, format='png', dpi=dpi, facecolor='none' if tr else 'white',
-                    transparent=tr, bbox_inches='tight', pad_inches=0.05)
+                    transparent=tr, bbox_inches=fbox)
         img = QImage.fromData(buf.getvalue(), 'PNG')
         if tr:
             img = _on_checkerboard(img)
@@ -2786,7 +2933,7 @@ class FigureExportDialog(QDialog):
         self._pv = None
         try:
             r = fig.canvas.get_renderer()
-            tb = fig.get_tightbbox(r).padded(0.05)
+            tb = getattr(fig, '_figexp_box', None) or fig.get_tightbbox(r).padded(PAD_IN)
             k = pm.width() / max(w_img, 1)
             ox = (self.preview.width() - pm.width()) / 2
             oy = (self.preview.height() - pm.height()) / 2
@@ -2855,31 +3002,38 @@ class FigureExportDialog(QDialog):
             return True
         return super().eventFilter(obj, ev)
 
-    def _size_note(self, fig, w_in, h_in):
-        """Page, plot-area and file size for the note under the preview.
+    def _size_note(self, fig, box, fits):
+        """File and plot-area size for the note under the preview.
 
-        The plot area (the frame of the panels) depends on the settings only;
-        the file is cropped to the drawing, so a legend outside the plot or a
-        long label makes the file larger without shrinking the plot."""
+        The file is the Width × Height set (fit_to_page); the plot area (the
+        frame of the panels) is what is left after the labels and legends.
+        When those alone need more room, the note says how large the file
+        will be instead."""
         dpi = int(self.spec.get('dpi', 1200))
         pw, ph = page_size_cm(self.spec, self._page)
-        txt = f'page {pw:.1f} × {ph:.1f} cm'
+        fw, fh = box.width * CM_PER_IN, box.height * CM_PER_IN
+        if fits:
+            txt = f'file {pw:.1f} × {ph:.1f} cm'
+        else:
+            txt = (f'does not fit {pw:.1f} × {ph:.1f} cm: the labels and legend '
+                   f'need {fw:.1f} × {fh:.1f} cm, so the file will be that size')
         try:
-            r = fig.canvas.get_renderer()
+            w_in, h_in = fig.get_size_inches()
             boxes = [a.get_position() for a in fig.axes if a.get_visible()]
             if boxes:
                 x0 = min(b.x0 for b in boxes); x1 = max(b.x1 for b in boxes)
                 y0 = min(b.y0 for b in boxes); y1 = max(b.y1 for b in boxes)
                 txt += (f'  ·  plot area {(x1 - x0) * w_in * CM_PER_IN:.1f} × '
                         f'{(y1 - y0) * h_in * CM_PER_IN:.1f} cm')
-            tb = fig.get_tightbbox(r)
-            fw, fh = tb.width + 0.1, tb.height + 0.1      # pad_inches 0.05
-            txt += (f'  ·  file {fw * CM_PER_IN:.1f} × {fh * CM_PER_IN:.1f} cm, '
-                    f'{int(round(fw * dpi))} × {int(round(fh * dpi))} px '
-                    f'at {dpi} dpi')
         except Exception:
-            txt += (f' at {dpi} dpi  ·  {int(round(w_in * dpi))} × '
-                    f'{int(round(h_in * dpi))} px')
+            pass
+        txt += (f'  ·  {int(round(box.width * dpi))} × '
+                f'{int(round(box.height * dpi))} px at {dpi} dpi')
+        try:
+            if labels_overlap(fig):
+                txt += '  ·  labels overlap: set a larger size or smaller text'
+        except Exception:
+            pass
         return txt
 
     def resizeEvent(self, ev):
@@ -3063,16 +3217,19 @@ class FigureExportDialog(QDialog):
             if self._extra_render is not None and (want_page or want_file):
                 fig2 = Figure(figsize=figsize(self.spec, 1), facecolor='white')
                 self._extra_render(fig2, page_spec(self.spec, 1))
-            written = []
+            written, too_big = [], []
             if want_page and fig2 is not None and fmt == 'pdf':
                 from matplotlib.backends.backend_pdf import PdfPages
                 with matplotlib.rc_context(EDITABLE_TEXT), PdfPages(path) as pdf:
                     tr = bool(self.spec.get('transparent'))
                     for pg, f in enumerate((fig, fig2)):
                         finish_figure(f, self.spec, pg)
+                        box, fits = fit_to_page(f, self.spec, pg)
+                        if not fits:
+                            too_big.append(box)
                         pdf.savefig(f, dpi=int(self.spec.get('dpi', 1200)),
                                     facecolor='none' if tr else 'white', transparent=tr,
-                                    bbox_inches='tight', pad_inches=0.05)
+                                    bbox_inches=box)
                 written.append(path + '   (2 pages)')
             else:
                 if want_page and fmt != 'pdf':
@@ -3080,16 +3237,21 @@ class FigureExportDialog(QDialog):
                             f'the {self._extra_label.lower()} was written as its own '
                             'file instead.')
                     want_file = True
-                save_figure(fig, path, self.spec)
+                if not save_figure(fig, path, self.spec):
+                    too_big.append(fig._figexp_box)
                 written.append(path)
             if want_file and fig2 is not None and not (want_page and fmt == 'pdf'):
                 base, ext = os.path.splitext(path)
                 p2 = f'{base}_{self._extra_suffix}{ext}'
-                save_figure(fig2, p2, self.spec, page=1)
+                if not save_figure(fig2, p2, self.spec, page=1):
+                    too_big.append(fig2._figexp_box)
                 written.append(p2)
         except Exception as e:
             QMessageBox.critical(self, 'Export error', str(e))
             return
+        for b in too_big:
+            note += (f'\nThe labels and legend did not fit the size set, so a '
+                     f'file is {b.width * CM_PER_IN:.1f} × {b.height * CM_PER_IN:.1f} cm.')
         self._remember()
         QMessageBox.information(self, 'Saved',
                                 'Saved:\n' + '\n'.join(written) + note)

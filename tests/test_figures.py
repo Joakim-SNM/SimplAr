@@ -806,6 +806,47 @@ def test_dialog_sections_and_search():
           'search finds settings by name')
 
 
+def test_file_is_the_size_set():
+    print('Export: the file is exactly the Width x Height set')
+    from pypdf import PdfReader
+    from PIL import Image
+    pl = load('4_plateau_isochron/plateau_isochron.py', 'pl_size')
+    w = pl.PlateauWindow()
+    load_demo(w)
+    d = tempfile.mkdtemp()
+    for wcm, hcm, legend, fmt in ((8.3, 8.4, 'auto', 'pdf'), (17.0, 19.0, 'below', 'pdf'),
+                                  (18.0, 20.0, 'below', 'png'), (8.7, 12.0, 'auto', 'svg')):
+        sp = export.default_spec(w._export_panels(), w._export_options())
+        sp.update(width_cm=wcm, height_cm=hcm, dpi=300, legend=legend, fmt=fmt)
+        fig = Figure(figsize=export.figsize(sp), facecolor='white')
+        w._export_render(fig, sp)
+        path = os.path.join(d, f'f.{fmt}')
+        assert export.save_figure(fig, path, sp), (wcm, hcm, 'did not fit')
+        if fmt == 'pdf':
+            b = PdfReader(path).pages[0].mediabox
+            got = float(b.width) / 72 * 2.54, float(b.height) / 72 * 2.54
+            tol = 0.001
+        elif fmt == 'png':
+            im = Image.open(path)
+            got = im.width / 300 * 2.54, im.height / 300 * 2.54
+            tol = 2.54 / 300 / 2 + 1e-9          # half a pixel
+        else:
+            import re
+            head = open(path, encoding='utf8').read(2000)
+            pt = [float(v) for v in re.search(r'width="([\d.]+)pt" height="([\d.]+)pt"', head).groups()]
+            got = pt[0] / 72 * 2.54, pt[1] / 72 * 2.54
+            tol = 0.001
+        assert abs(got[0] - wcm) <= tol and abs(got[1] - hcm) <= tol, (fmt, wcm, hcm, got)
+        print(f'  ok  {fmt.upper()} set {wcm} x {hcm} cm, file {got[0]:.3f} x {got[1]:.3f} cm')
+    # too small for the text: nothing is cut off, and the export says so
+    sp = export.default_spec(w._export_panels(), w._export_options())
+    sp.update(width_cm=3.0, height_cm=3.0, dpi=100, legend='below')
+    fig = Figure(figsize=export.figsize(sp), facecolor='white')
+    w._export_render(fig, sp)
+    assert not export.save_figure(fig, os.path.join(d, 'small.pdf'), sp)
+    print('  ok  a page too small for the labels keeps them whole and reports it')
+
+
 if __name__ == '__main__':
     test_plateau()
     test_probability()
@@ -823,4 +864,5 @@ if __name__ == '__main__':
     test_text_hierarchy()
     test_style_selector()
     test_dialog_sections_and_search()
+    test_file_is_the_size_set()
     print('ALL PASSED')

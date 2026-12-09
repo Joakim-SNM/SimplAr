@@ -1261,8 +1261,34 @@ def _check_rstd_age_consistency(raw_steps, cfg, tol_ma=0.05, tol_pct=0.1):
 # Spectrum canvas (three panels)
 # --------------------------------------------------------------------------
 
+# Plateau and combined-age labels: gap between the bracket line and the text
+# (points), and a white backing so steps and grid lines don't run through it.
+_LABEL_GAP_PT = 3.0
+_LABEL_BACKING = dict(boxstyle='square,pad=0.12', facecolor='white',
+                      edgecolor='none', alpha=0.8)
+
+
+# Step letters on the isochron: a thin white outline, so the atmospheric line,
+# the regression envelope and the grid don't run through them.
+from matplotlib import patheffects as _pe
+_LETTER_HALO = [_pe.withStroke(linewidth=2.5, foreground='white')]
+
+
+def _gap_in_data(ax, span, pt=None):
+    """_LABEL_GAP_PT (or pt) in data units of the age axis; 0.8 % of the age
+    range when the axes has no size yet."""
+    pt = _LABEL_GAP_PT if pt is None else pt
+    try:
+        px, dpi = float(ax.bbox.height), float(ax.figure.dpi)
+        if px > 0 and dpi > 0:
+            return pt * dpi / 72.0 * span / px
+    except Exception:
+        pass
+    return span * 0.008
+
+
 def _bracket_y_in_axes(ax, yr, data_top, n_lines, fontsize=8.5,
-                       gap_frac=0.04, pad_frac=0.008, at=None):
+                       gap_frac=0.04, pad_frac=0.008, at=None, gap_pt=None):
     """Y (data coords) for a plateau bracket so the bracket and the label that
     hangs above it both stay inside the age panel.
 
@@ -1287,7 +1313,8 @@ def _bracket_y_in_axes(ax, yr, data_top, n_lines, fontsize=8.5,
         pass
     if px > 0 and dpi > 0:
         # 1.45 = line height / font size, leaving a little inter-line air.
-        lbl_data = n_lines * fontsize * 1.45 * dpi / 72.0 * span / px
+        _g = _LABEL_GAP_PT if gap_pt is None else gap_pt
+        lbl_data = (n_lines * fontsize * 1.45 + _g) * dpi / 72.0 * span / px
     else:
         lbl_data = span * 0.06 * n_lines      # no usable geometry yet
     ceiling = hi - lbl_data - span * (pad_frac + 0.012)
@@ -1632,19 +1659,22 @@ class PlateauCanvas(FigureCanvas):
                f"MSWD\u202f=\u202f{r['mswd']:.2f},  "
                f"p\u202f=\u202f{r['prob']:.2f})"
                + ("  [manual]" if manual else ""))
+        # The text keeps a fixed gap in points from the bracket line, and a
+        # white backing, so no line of the plot runs through it.
+        _gap = _gap_in_data(ax, yr_span)
         if top:
             # Big text: the age above the line, the statistics below it
             _head, _tail = lbl.split('   ', 1)
-            ax.text(xm, bracket_y + yr_span * 0.008, _head,
+            ax.text(xm, bracket_y + _gap, _head,
                     ha='center', va='bottom', fontsize=8.5, fontweight='bold',
-                    color=bracket_color, clip_on=True, zorder=6)
-            ax.text(xm, bracket_y - yr_span * 0.008, _tail,
+                    color=bracket_color, clip_on=True, zorder=6, bbox=_LABEL_BACKING)
+            ax.text(xm, bracket_y - _gap, _tail,
                     ha='center', va='top', fontsize=8.5, fontweight='bold',
-                    color=bracket_color, clip_on=True, zorder=6)
+                    color=bracket_color, clip_on=True, zorder=6, bbox=_LABEL_BACKING)
         else:
-            ax.text(xm, bracket_y + yr_span * 0.008, lbl,
+            ax.text(xm, bracket_y + _gap, lbl,
                     ha='center', va='bottom', fontsize=8.5, fontweight='bold',
-                    color=bracket_color, clip_on=True, zorder=6)
+                    color=bracket_color, clip_on=True, zorder=6, bbox=_LABEL_BACKING)
 
         # Analytical and full-external errors in bottom-left
         if not getattr(self, '_show_err_box', True):
@@ -1655,7 +1685,7 @@ class PlateauCanvas(FigureCanvas):
                 f"Analytical: \u00b1{e1s_ana:{_af}} Ma ({sig_lbl})\n"
                 f"External: \u00b1{e1s_ext:{_af}} Ma ({sig_lbl})",
                 ha='left', va='bottom', fontsize=8, color='#555',
-                transform=ax.transAxes, clip_on=True, zorder=5)
+                transform=ax.transAxes, clip_on=True, zorder=5, bbox=_LABEL_BACKING)
 
     def _draw_int_age(self, ax, steps_c, age_range, display_1sigma=False,
                       age_dec=2):
@@ -1862,22 +1892,25 @@ def _draw_overlay_figure(fig, sessions, age_range, global_cfg=None, combined_e1s
             from matplotlib.transforms import blended_transform_factory
             _lbl_tr = blended_transform_factory(ax_age.transAxes, ax_age.transData)
             if show_bracket:
+                # A fixed gap in points from the bracket line, and a white
+                # backing, so no line of the plot runs through the summary.
+                _gap = _gap_in_data(ax_age, yr_span)
                 _parts = lbl.split('\n', 1)
                 if label_top and len(_parts) == 2:
                     # Big text: combined age above the line, statistics below
-                    ax_age.text(0.5, by + yr_span * 0.008, _parts[0],
+                    ax_age.text(0.5, by + _gap, _parts[0],
                                 ha='center', va='bottom', fontsize=8.5,
                                 fontweight='bold', color='#111',
-                                transform=_lbl_tr, clip_on=True, zorder=6)
-                    ax_age.text(0.5, by - yr_span * 0.008, _parts[1],
+                                transform=_lbl_tr, clip_on=True, zorder=6, bbox=_LABEL_BACKING)
+                    ax_age.text(0.5, by - _gap, _parts[1],
                                 ha='center', va='top', fontsize=8.5,
                                 fontweight='bold', color='#111',
-                                transform=_lbl_tr, clip_on=True, zorder=6)
+                                transform=_lbl_tr, clip_on=True, zorder=6, bbox=_LABEL_BACKING)
                 else:
-                    ax_age.text(0.5, by + yr_span * 0.008, lbl,
+                    ax_age.text(0.5, by + _gap, lbl,
                                 ha='center', va='bottom', fontsize=8.5,
                                 fontweight='bold', color='#111',
-                                transform=_lbl_tr, clip_on=True, zorder=6)
+                                transform=_lbl_tr, clip_on=True, zorder=6, bbox=_LABEL_BACKING)
             _e1si = (combined_e1s_ana if combined_e1s_ana is not None else e1s) * _scale
             _e1se = (combined_e1s_ext if combined_e1s_ext is not None else e1s) * _scale
             if show_err_box:
@@ -1885,7 +1918,8 @@ def _draw_overlay_figure(fig, sessions, age_range, global_cfg=None, combined_e1s
                             f"Analytical: ±{_e1si:{_af}} Ma ({_sig_lbl})\n"
                             f"External: ±{_e1se:{_af}} Ma ({_sig_lbl})",
                             ha='left', va='bottom', fontsize=8, color='#555',
-                            transform=ax_age.transAxes, clip_on=True, zorder=5)
+                            transform=ax_age.transAxes, clip_on=True, zorder=5,
+                            bbox=_LABEL_BACKING)
 
     if legend_handles and show_legend:
         ax_age.legend(handles=legend_handles, loc='lower right',
@@ -2001,6 +2035,19 @@ class IsochronCanvas(FigureCanvas):
         x0, x1 = ax.get_xlim()
         y0, y1 = ax.get_ylim()
         return min(x0, x1) <= 0.0 <= max(x0, x1) and min(y0, y1) <= y <= max(y0, y1)
+
+    @staticmethod
+    def _clip_intercept_bar(ax, eb):
+        """Keep the intercept's error bar inside the plot height.  The diamond
+        may stay unclipped on the y-axis, but a bar longer than the axis (a
+        poorly constrained intercept) must not run out of the frame, where
+        the export's crop to the drawing would also make the page taller."""
+        from matplotlib.transforms import Bbox, TransformedBbox
+        box = TransformedBbox(Bbox([[-0.05, 0.0], [1.0, 1.0]]), ax.transAxes)
+        for art in (*eb[1], *eb[2]):
+            art.set_clip_on(True)
+            art.set_clip_path(None)
+            art.set_clip_box(box)
 
     def _labels_on(self):
         return (not getattr(self, '_compact', False)
@@ -2155,7 +2202,7 @@ class IsochronCanvas(FigureCanvas):
             high = (y - lo) / (hi - lo) > 0.75 if hi > lo else False
             # caption always at the right-hand end of the line
             x_at, dx, ha = ax.get_xlim()[1], -4, 'right'
-            dy, va = (-3, 'top') if high else (3, 'bottom')
+            dy, va = (-5, 'top') if high else (5, 'bottom')
             ax.annotate(f'atmospheric \u2074\u2070Ar/\u00b3\u2076Ar = {atm:g}',
                         xy=(x_at, y), xytext=(dx, dy),
                         textcoords='offset points', ha=ha, va=va,
@@ -2199,7 +2246,7 @@ class IsochronCanvas(FigureCanvas):
                         xytext=(4, 4), textcoords='offset points',
                         fontsize=8.5, ha='left', va='bottom',
                         color='#222', fontweight='bold',
-                        clip_on=True, zorder=6)
+                        clip_on=True, zorder=6, path_effects=_LETTER_HALO)
 
         # ── Draw excluded steps: red, not used in regression ─────────────────
         _excl_col = '#e74c3c'
@@ -2223,7 +2270,7 @@ class IsochronCanvas(FigureCanvas):
                             xytext=(4, 4), textcoords='offset points',
                             fontsize=8.5, ha='left', va='bottom',
                             color=_excl_col, fontweight='bold',
-                            clip_on=True, zorder=6)
+                            clip_on=True, zorder=6, path_effects=_LETTER_HALO)
 
         # ── Set axis limits before drawing the regression line ─────────────
         iso_zoom = getattr(self, '_iso_zoom', 'data')
@@ -2280,10 +2327,11 @@ class IsochronCanvas(FigureCanvas):
 
             # Y-intercept marker at (0, a): shows initial ratio on the plot
             if init_ratio is not None and getattr(self, '_show_intercept', True):
-                ax.errorbar([0], [a], yerr=[[2.0 * _mf * sa_int], [2.0 * _mf * sa_int]],
-                            fmt='D', color='#333', markersize=5,
-                            capsize=3, elinewidth=1.0, zorder=7,
-                            clip_on=not self._on_y_axis(ax, a))
+                _eb = ax.errorbar([0], [a], yerr=[[2.0 * _mf * sa_int], [2.0 * _mf * sa_int]],
+                                  fmt='D', color='#333', markersize=5,
+                                  capsize=3, elinewidth=1.0, zorder=7,
+                                  clip_on=not self._on_y_axis(ax, a))
+                self._clip_intercept_bar(ax, _eb)
 
             # Age and three tiers from the shared isochron rule (isochron_tiers)
             _it = isochron_tiers(steps, fit, J, lam, normal_isochron, cfg)
@@ -2471,7 +2519,7 @@ class IsochronCanvas(FigureCanvas):
                                      xytext=(4, 4), textcoords='offset points',
                                      fontsize=8.5, ha='left', va='bottom',
                                      color='#222', fontweight='bold',
-                                     clip_on=True, zorder=6)
+                                     clip_on=True, zorder=6, path_effects=_LETTER_HALO)
 
             # Steps outside the plateaus, grey as in the stacked age spectra
             # (red would read as one of the aliquot colours)
@@ -2493,7 +2541,7 @@ class IsochronCanvas(FigureCanvas):
                                      xytext=(4, 4), textcoords='offset points',
                                      fontsize=8.5, ha='left', va='bottom',
                                      color=_excl_col, fontweight='bold',
-                                     clip_on=True, zorder=6)
+                                     clip_on=True, zorder=6, path_effects=_LETTER_HALO)
 
             pts = [(s[x_k], s[sx_k], s[y_k], s[sy_k],
                     s.get(ri_k, 0.0) or 0.0, gi)
@@ -2578,11 +2626,12 @@ class IsochronCanvas(FigureCanvas):
                         init2_ratio_2s *= np.sqrt(fit2['mswd'])
                     if (init2_ratio is not None
                             and getattr(self, '_show_intercept', True)):
-                        self.ax.errorbar([0], [a2], yerr=[[2.0 * _mf2 * sa2_int],
-                                                          [2.0 * _mf2 * sa2_int]],
-                                         fmt='D', color='#333', markersize=5,
-                                         capsize=3, elinewidth=1.0, zorder=7,
-                                         clip_on=not self._on_y_axis(self.ax, a2))
+                        _eb2 = self.ax.errorbar([0], [a2], yerr=[[2.0 * _mf2 * sa2_int],
+                                                                 [2.0 * _mf2 * sa2_int]],
+                                                fmt='D', color='#333', markersize=5,
+                                                capsize=3, elinewidth=1.0, zorder=7,
+                                                clip_on=not self._on_y_axis(self.ax, a2))
+                        self._clip_intercept_bar(self.ax, _eb2)
 
                     lines2 = []
                     _gap = '\n' if getattr(self, '_stats_stacked', False) else '  '

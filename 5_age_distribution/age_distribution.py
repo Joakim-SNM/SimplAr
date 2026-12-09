@@ -1073,7 +1073,7 @@ class SamplePanel(QFrame):
         self.name = QLineEdit(self.s.name)
         self.name.textChanged.connect(self._on_name)
         hdr.addWidget(self.name, 1)
-        self.cb_ex = QCheckBox('Exclude')
+        self.cb_ex = QCheckBox('Hide')
         self.cb_ex.setChecked(self.s.excluded)
         self.cb_ex.setToolTip(
             'Leave this sample out of the plot, the combined age, the reports and the\n'
