@@ -82,7 +82,7 @@ from arar_math import (
     cfg_J, scale_sem, position_ident, read_jflux, serialize_disk_flux,
     deserialize_disk_flux, merge_disk_flux, flux_hole_R, flux_hole_rel, flux_hole_J,
     isochron_age, draw_budget_pie, combine, file_age_calibration, file_err_div,
-    METHOD_WM, METHOD_GLS, method_key,
+    METHOD_WM, METHOD_GLS, method_key, scatter_chi2,
 )
 from flux_dialog import FluxAssignDialog, FluxHost
 from calibration_dialog import CalibrationDialog
@@ -9182,8 +9182,18 @@ class PlateauWindow(QMainWindow):
             F_bar   = float(np.sum(E * F_arr) / np.sum(E))
             sF_bar  = float(np.sqrt(1.0 / np.sum(E)))    # analytical SEM (1σ)
 
-            # MSWD on ratios (Eq. 14)
-            chi2_v  = float(np.sum(E * (F_arr - F_bar)**2))
+            # MSWD on ratios (Eq. 14), judged against the ratio errors and
+            # each aliquot's J error, which its steps share and which the
+            # stack's ρ correlates between aliquots: steps of aliquots on
+            # independent J may differ by that J error without counting as
+            # overdispersion (arar_math.scatter_chi2).  On one J this is the
+            # usual Σ E (F − F̄)².
+            F_si  = np.asarray(F_si)
+            rho_J = self._build_stack_pcorr(si_list)
+            k_si  = np.array([si_list.index(si) for si in F_si])
+            dJ    = F_arr * np.array([sess_J[si][2] for si in F_si])
+            V0    = np.diag(sF_arr**2) + np.outer(dJ, dJ) * rho_J[np.ix_(k_si, k_si)]
+            chi2_v  = scatter_chi2(F_arr, V0, sF_arr)
             mswd    = chi2_v / (n - 1) if n > 1 else 0.0
             prob    = float(1.0 - chi2_cdf(chi2_v, n - 1)) if n > 1 else 1.0
 
@@ -9262,6 +9272,29 @@ class PlateauWindow(QMainWindow):
                           [s['err1s'] for s in all_steps])
         if r is None:
             return None, None, None, None
+        if r['n'] > 1:
+            # the MSWD judged against the step errors plus the J and
+            # calibration terms the aliquots do not share, as in the ratio
+            # path above (arar_math.scatter_chi2)
+            si_a  = np.asarray(si_w)
+            k_si  = np.array([si_list.index(si) for si in si_a])
+            ages0 = np.array([s['age'] for s in all_steps])
+            err0  = np.array([s['err1s'] for s in all_steps])
+            cfg0  = [sess_J[si][0] for si in si_a]
+            dJ    = np.array([dt_dlnR(t0, c.get('lambdaYr', LAMBDA_DEFAULT)) * sess_J[si][2]
+                              for t0, c, si in zip(ages0, cfg0, si_a)])
+            rho0  = self._build_stack_pcorr(si_list)
+            C0, _ = systematic_matrix(ages0, cfg0)
+            g0    = [calibration_group_key(c) for c in cfg0]
+            same0 = np.array([[x == y for y in g0] for x in g0], float)
+            V0    = (np.diag(err0**2) + np.outer(dJ, dJ) * rho0[np.ix_(k_si, k_si)]
+                     + (C0 @ C0.T) * same0)
+            chi2 = scatter_chi2(ages0, V0, err0)
+            r['chi2'] = chi2
+            r['mswd'] = chi2 / (r['n'] - 1)
+            r['prob'] = float(1.0 - chi2_cdf(chi2, r['n'] - 1))
+            r['overdispersed'] = r['mswd'] > mswd_critical(r['n'])
+            r['sem_scaled'] = r['sem'] * math.sqrt(r['mswd']) if r['overdispersed'] else r['sem']
         e1s_ana = scale_sem(r['sem'], r['mswd'], r['prob'], r['n'],
                             self._global_cfg.get('errMode', 'sem_mswd_2s'),
                             self._global_cfg.get('pCut', 5.0))

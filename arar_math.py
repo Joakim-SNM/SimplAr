@@ -831,6 +831,66 @@ def j_correlation(points, disk_flux, force=False):
     return rho
 
 
+def shared_cov(p, s, position_group=None, standard_group=None, p_corr=None,
+               sys_components=None):
+    """J block P and calibration block S of the covariance of N ages.
+
+    P_ij = ρ_ij p_i p_j with p_corr given, else p_i p_j for ages in the same
+    position group; S_ij = Σ_k c_ik c_jk with sys_components given (one shared
+    calibration parameter at a time), else s_i s_j, for ages in the same
+    standard group.  Used by combine_ages and combine_ages_vermeesch."""
+    p = np.asarray(p, float)
+    s = np.asarray(s, float)
+    n = len(p)
+    if position_group is None:
+        position_group = list(range(n))
+    if standard_group is None:
+        standard_group = [0] * n
+    if p_corr is not None:
+        P = np.outer(p, p) * np.asarray(p_corr, float)
+    else:
+        P = np.array([[p[i] * p[j] if position_group[i] == position_group[j] else 0.0
+                       for j in range(n)] for i in range(n)]).reshape(n, n)
+    same_std = np.array([[standard_group[i] == standard_group[j]
+                          for j in range(n)] for i in range(n)], float).reshape(n, n)
+    if sys_components is not None:
+        C = np.asarray(sys_components, float).reshape(n, -1)
+        S = (C @ C.T) * same_std
+    else:
+        S = np.outer(s, s) * same_std
+    return P, S
+
+
+def scatter_chi2(t, V0, sigma=None):
+    """χ² (n − 1 degrees of freedom) of the values t about their generalised-
+    least-squares mean under the covariance V0 they are known to carry.
+
+    With V0 = diag(σ²) this is the usual Σ w (t − t̄)².  A J or calibration
+    term that the values share in equal measure leaves it unchanged; a term
+    they do not share (independent J values, different monitors) widens how
+    far they may scatter, so that scatter is not taken for overdispersion,
+    scaled into the analytical tier and then added again in the internal or
+    external tier.  If V0 cannot be solved, the analytical χ² with the 1σ
+    errors sigma (else √diag V0) is returned."""
+    t = np.asarray(t, float)
+    n = len(t)
+    if n < 2:
+        return 0.0
+    V0 = np.asarray(V0, float)
+    one = np.ones(n)
+    try:
+        Vi1 = np.linalg.solve(V0, one)
+        r = t - float(Vi1 @ t) / float(one @ Vi1)
+        chi2 = float(r @ np.linalg.solve(V0, r))
+    except np.linalg.LinAlgError:
+        chi2 = float('nan')
+    if not (np.isfinite(chi2) and chi2 >= 0.0):
+        e2 = (np.asarray(sigma, float)**2 if sigma is not None else np.diag(V0))
+        w = 1.0 / e2
+        chi2 = float((w * (t - (w * t).sum() / w.sum())**2).sum())
+    return chi2
+
+
 def combine_ages(ages, sigma_ana, sigma_int=None, sigma_ext=None,
                  position_group=None, standard_group=None,
                  scale_overdispersion=True, od_mode='threshold', p_corr=None,
@@ -846,6 +906,10 @@ def combine_ages(ages, sigma_ana, sigma_int=None, sigma_ext=None,
     od_mode selects the overdispersion trigger: 'threshold' (Wendt & Carl
     1991 95% limit) or 'mswd_gt1'. When triggered and scale_overdispersion
     is set, the analytical variance is multiplied by MSWD (σ by √MSWD).
+    The MSWD is that of the ages under their analytical errors plus the J and
+    calibration terms they do not share (scatter_chi2): ages on one J give
+    the usual analytical MSWD, and scatter that independent J values explain
+    is not scaled into σ_ana and then added again in the internal tier.
 
     p_corr, if given, is an NxN correlation matrix for the J-flux block and
     overrides position_group there, used when a loaded .jflux file provides
@@ -872,7 +936,9 @@ def combine_ages(ages, sigma_ana, sigma_int=None, sigma_ext=None,
     wh = w / Sw
     wm = float((wh * ages).sum())
     if n > 1:
-        chi2 = float((w * (ages - wm)**2).sum())
+        P, S = shared_cov(p, s, position_group, standard_group, p_corr,
+                          sys_components)
+        chi2 = scatter_chi2(ages, np.diag(a**2) + P + S, a)
         mswd = chi2 / (n - 1)
         thr = mswd_critical(n)           # Wendt & Carl 1991, n-dependent
         over = (mswd > 1.0) if od_mode == 'mswd_gt1' else (mswd > thr)
@@ -962,6 +1028,9 @@ def combine_ages_vermeesch(ages, sigma_ana, sigma_int=None, sigma_ext=None,
     variance of this mean under A, A + P and A + P + S, wᵀAw, wᵀ(A+P)w and
     wᵀVw with w the GLS weights, so they describe the reported age.
 
+    The reported MSWD and p are those of the ages under A + P + S, the
+    covariance ω is fitted on (scatter_chi2).
+
     With return_matrices=True the result also carries the A, P, S blocks and V.
     sys_components (n × k, from systematic_matrix) builds the standard block as
     S_ij = Σ_k c_ik c_jk within a standard group.
@@ -978,26 +1047,12 @@ def combine_ages_vermeesch(ages, sigma_ana, sigma_int=None, sigma_ext=None,
     if standard_group is None:
         standard_group = [0] * n
 
-    w0 = 1.0 / a**2
-    mu_o = float((w0 * t).sum() / w0.sum())
-    chi2 = float((w0 * (t - mu_o)**2).sum()) if n > 1 else 0.0
+    P, S = shared_cov(p, s, position_group, standard_group, p_corr,
+                      sys_components)
+    A0 = np.diag(a**2)
+    chi2 = scatter_chi2(t, A0 + P + S, a)
     mswd = chi2 / (n - 1) if n > 1 else 1.0
     prob = float(1.0 - chi2_cdf(chi2, n - 1)) if n > 1 else 1.0
-
-    if p_corr is not None:
-        P = np.outer(p, p) * np.asarray(p_corr, float)
-    else:
-        P = np.array([[p[i] * p[j] if position_group[i] == position_group[j] else 0.0
-                       for j in range(n)] for i in range(n)])
-    same_std = np.array([[standard_group[i] == standard_group[j]
-                          for j in range(n)] for i in range(n)], float)
-    if sys_components is not None:
-        C = np.asarray(sys_components, float).reshape(n, -1)
-        S = (C @ C.T) * same_std
-    else:
-        S = np.outer(s, s) * same_std
-
-    A0 = np.diag(a**2)
     om2 = (ml_overdispersion(t, a, V0=A0 + P + S, reml=reml)
            if random_effects else 0.0)
     A = A0 + om2 * np.eye(n)

@@ -122,6 +122,36 @@ def test_reduces_to_weighted_mean():
     check('sigma (Ma)', g['sigma_ana'], w['sigma_ana'], 1e-12)
 
 
+def test_mswd_of_unshared_j():
+    print('MSWD of combined ages: J the ages share leaves it, J they do not is allowed for:')
+    rng = np.random.default_rng(4)
+    n = 6
+    t = 56.0 + rng.normal(0, 0.03, n)
+    a = np.full(n, 0.015)
+    si = np.hypot(a, 0.02)
+    w = 1 / a**2
+    plain = float((w * (t - (w * t).sum() / w.sum())**2).sum()) / (n - 1)
+    for name, fn in (('WM', am.combine_ages), ('GLS', am.combine_ages_vermeesch)):
+        check(f'{name}, one J: MSWD = analytical MSWD', fn(t, a, si, position_group=[0] * n)['mswd'],
+              plain, 1e-9)
+    # independent J: χ² of the ages about their GLS mean under diag(σ_ana² + σ_J²)
+    v = si**2
+    m = (t / v).sum() / (1 / v).sum()
+    check('WM, independent J: MSWD under σ_ana² + σ_J²', am.combine_ages(t, a, si)['mswd'],
+          float(((t - m)**2 / v).sum()) / (n - 1), 1e-9)
+    # with σ_J = σ_ana and independent J, the √MSWD scaling must not
+    # carry the J scatter into σ_ana (it was then added again as J)
+    trig, ratio = 0, []
+    for _ in range(4000):
+        tt = rng.normal(0, 1, 5) + rng.normal(0, 1, 5)
+        r = am.combine_ages(tt, np.ones(5), np.full(5, math.sqrt(2)))
+        trig += r['overdispersed']
+        ratio.append(r['sigma_int'] / math.sqrt(2 / 5))
+    print(f'  ok  independent J: scaled in {trig / 4000:.1%} of runs, '
+          f'mean σ_int / correct {np.mean(ratio):.3f}')
+    assert trig / 4000 < 0.08 and np.mean(ratio) < 1.05
+
+
 # --------------------------------------------------------------------------
 # Mixture models (arar_math) and the Mixture view of the Age distribution
 # tool.
@@ -407,6 +437,7 @@ if __name__ == '__main__':
     test_bcg_reml()
     test_against_independent_ml()
     test_reduces_to_weighted_mean()
+    test_mswd_of_unshared_j()
     test_information_matrix()
     test_em_is_the_maximum()
     test_one_component_is_the_weighted_mean()
