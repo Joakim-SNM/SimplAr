@@ -51,7 +51,7 @@ from PyQt5.QtWidgets import (
     QFrame, QDoubleSpinBox, QSpinBox, QComboBox,
     QCheckBox, QButtonGroup, QRadioButton, QDialog, QDialogButtonBox,
     QMessageBox, QAction, QSizePolicy, QScrollArea,
-    QTreeWidget, QTreeWidgetItem, QTextEdit, QStackedWidget,
+    QTreeWidget, QTreeWidgetItem, QTextEdit, QStackedWidget, QMenu, QInputDialog,
 )
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont, QColor
@@ -77,7 +77,7 @@ from arar_math import (
     DEFAULT_STD_AGE_ERR_TYPE,
     external_sigma_array, age_error_budget,
     full_systematics_warning, calibration_warning, force_light, no_wheel_on_dropdowns, calibration_group_key,
-    internal_sigma_array, systematic_matrix, dt_dlnR, fc_ingrowth, cfg_ingrowth, j_correlation, match_flux_hole, flux_hole_matches,
+    internal_sigma_array, systematic_matrix, dt_dlnR, fc_ingrowth, cfg_ingrowth, j_correlation, match_flux_hole, flux_hole_matches, cfg_irradiation, named_irradiation,
     external_route,
     cfg_J, scale_sem, position_ident, read_jflux, serialize_disk_flux,
     deserialize_disk_flux, merge_disk_flux, flux_hole_R, flux_hole_rel, flux_hole_J,
@@ -554,6 +554,10 @@ def integrated_age(steps_c, lam):
         return None
     mean = math.log1p(X) / lam
     sem = math.sqrt(float(((f * g * e) ** 2).sum())) / (1.0 + X)
+    # a trapped ratio other than the file's: its error moves every step at once
+    if all('dRdT' in s and s.get('j_val') for s in st) and st[0].get('trap_sT'):
+        dX = sum(fi * s['j_val'] * s['dRdT'] for fi, s in zip(f, st))
+        sem = math.hypot(sem, dX * st[0]['trap_sT'] / ((1.0 + X) * lam))
     return dict(mean=mean / 1e6, sem=sem / 1e6, n=len(st))
 
 
@@ -855,6 +859,10 @@ _SESSION_CFG_DEFAULTS = dict(
     lambdaErrYr=LAMBDA_ERR,      # 1σ uncertainty on λ (yr⁻¹)
     fullSystematics=False,       # False → intercalibrated external (default);
                                  # True  → Min et al. (2000) full external (physical λ)
+    # trapped 40Ar/36Ar the step 40Ar* is taken against: 'air' (as reduced in
+    # the file), 'isochron' (the inverse-isochron intercept of the plateau
+    # steps) or 'value' (trappedVal ± trappedErr, 1σ)
+    trapped='air', trappedVal=298.56, trappedErr=0.31,
 )
 
 
@@ -1153,6 +1161,184 @@ def _compute_steps_with_age_mode(raw_steps, cfg):
     return out
 
 
+_TRAPPED_KEYS = ('trapped', 'trappedVal', 'trappedErr')
+_TRAPPED_LABEL = {'air': 'atmospheric, as in the file',
+                  'isochron': 'inverse isochron of the plateau steps',
+                  'value': 'typed'}
+
+
+def _trapped_steps(raw_steps, T, sT, lam):
+    """Steps with ⁴⁰Ar*/³⁹Ar_K taken against a trapped ⁴⁰Ar/³⁶Ar of T.
+
+    From the inverse-isochron coordinates of each step, x = ³⁹Ar_K/⁴⁰Ar and
+    y = ³⁶Ar_trapped/⁴⁰Ar (corrected for Ca and Cl, as the isochron uses them):
+        R = (1 − T·y)/x,   %⁴⁰Ar* = 100·(1 − T·y)
+    with σR from σx, σy and their correlation (iso_iri), not including σT:
+    T is shared by every step, so its error is added once to the plateau and
+    total-gas ages (dRdT, trap_sT).  The age is redone with the step's own J
+    for Imported ages.  A step without the coordinates keeps its values."""
+    out = []
+    for s in raw_steps:
+        x, sx = s.get('iso_nx'), s.get('iso_nsx')
+        y, sy = s.get('iso_ny'), s.get('iso_nsy')
+        if not (x and x > 0 and y is not None and sx is not None and sy is not None):
+            out.append(s)
+            continue
+        rho = s.get('iso_iri') or 0.0
+        R = (1.0 - T * y) / x
+        dx, dy = -R / x, -T / x
+        var = (dx * sx) ** 2 + (dy * sy) ** 2 + 2.0 * dx * dy * rho * sx * sy
+        sc = dict(s, r4039=R, err_r4039=math.sqrt(max(var, 0.0)),
+                  pct40=100.0 * (1.0 - T * y), dRdT=-y / x, trap_sT=sT)
+        j = s.get('j_val') or 0.0
+        if j > 0 and lam and 1.0 + j * R > 0:
+            sc['age'] = math.log1p(j * R) / lam * 1e-6
+            sc['err1s'] = j * sc['err_r4039'] / (lam * (1.0 + j * R)) * 1e-6
+            if 'err2s' in sc:
+                sc['err2s'] = 2.0 * sc['err1s']
+        out.append(sc)
+    return out
+
+
+def _isochron_trapped(steps_c, plateau):
+    """(T, 1σ, fit) from the inverse isochron of the plateau steps: the
+    y-intercept a gives T = 1/a, its error ×√MSWD when MSWD > 1 (isochron_age).
+    None when there is no plateau or the fit fails."""
+    if not plateau:
+        return None
+    pts = [steps_c[i] for i in plateau['ois']
+           if all(steps_c[i].get(k) is not None
+                  for k in ('iso_nx', 'iso_nsx', 'iso_ny', 'iso_nsy'))
+           and steps_c[i]['iso_nx'] > 0 and steps_c[i]['iso_ny'] > 0]
+    if len(pts) < 3:
+        return None
+    fit = york_regression([s['iso_nx'] for s in pts], [s['iso_nsx'] for s in pts],
+                          [s['iso_ny'] for s in pts], [s['iso_nsy'] for s in pts],
+                          [s.get('iso_iri') or 0.0 for s in pts])
+    ia = isochron_age(fit, None, LAMBDA_DEFAULT, True)
+    if not ia['init_ratio']:
+        return None
+    return ia['init_ratio'], ia['init_ratio_1s'], fit
+
+
+def _step_dadT(s, lam):
+    """∂(step age)/∂T in Ma per unit of the trapped ratio, with the step's J."""
+    j = s.get('j_val') or 0.0
+    if 'dRdT' not in s or j <= 0:
+        return 0.0
+    return j * s['dRdT'] / (lam * (1.0 + j * s['r4039'])) * 1e-6
+
+
+def _trapped_dtdT(steps_c, plateau, cfg):
+    """∂t/∂T (Ma per unit of T) of the plateau age: the mean moves with T in
+    every step at once, ∂(mean)/∂T = Σwᵢ ∂vᵢ/∂T / Σwᵢ, the weights those of
+    the plateau mean (R in the R modes, ages for Imported ages), held fixed."""
+    st = [steps_c[i] for i in plateau['ois'] if 'dRdT' in steps_c[i]]
+    if not st:
+        return 0.0
+    lam = cfg.get('lambdaYr', LAMBDA_DEFAULT)
+    if cfg.get('ageFluxMode', 'imported') != 'imported' and plateau.get('J'):
+        w = [1.0 / s['err_r4039'] ** 2 for s in st if s.get('err_r4039')]
+        if len(w) != len(st):
+            return 0.0
+        dR = sum(wi * s['dRdT'] for wi, s in zip(w, st)) / sum(w)
+        R = (math.exp(lam * plateau['r']['mean'] * 1e6) - 1.0) / plateau['J']
+        return plateau['J'] * dR / (lam * (1.0 + plateau['J'] * R)) * 1e-6
+    num = den = 0.0
+    for s in st:
+        e = s.get('err1s') or 0.0
+        if e <= 0 or not s.get('j_val'):
+            return 0.0
+        num += _step_dadT(s, lam) / e ** 2
+        den += 1.0 / e ** 2
+    return num / den
+
+
+def _steps_and_plateau(raw_steps, cfg):
+    """(steps_c, plateau, trapped) of an aliquot, with the trapped ⁴⁰Ar/³⁶Ar
+    chosen under Settings.  For 'isochron' the intercept comes from the
+    inverse isochron of the plateau found with the file's atmospheric ratio,
+    once (as ArArCALC does), and the plateau is then found again on the
+    corrected steps.  trapped is None for 'air', else dict(T, sT, mode, note)
+    with the fit (n, MSWD) for 'isochron'; the plateau carries its 1σ term
+    as 'e1s_trapped', already added to its three tiers."""
+    steps_c = add_cumulative(_compute_steps_with_age_mode(raw_steps, cfg))
+    plateau = find_plateau(steps_c, cfg)
+    mode = cfg.get('trapped', 'air')
+    if mode == 'air' or not raw_steps:
+        return steps_c, plateau, None
+    info = dict(mode=mode, T=None, sT=None, note='')
+    if mode == 'isochron':
+        it = _isochron_trapped(steps_c, plateau)
+        if it is None:
+            info['note'] = ('no inverse isochron of the plateau steps (no plateau, '
+                            'or under 3 steps with isochron data): atmospheric kept')
+            return steps_c, plateau, info
+        info.update(T=it[0], sT=it[1], n=it[2]['n'], mswd=it[2]['mswd'],
+                    prob=it[2]['prob'])
+        if it[1] and abs(it[0] - ATM_40_36) < 2.0 * it[1]:
+            info['note'] = (f'within 2σ of atmospheric {ATM_40_36}: '
+                            'the isochron does not call for the correction')
+    else:
+        info.update(T=cfg.get('trappedVal'), sT=cfg.get('trappedErr') or 0.0)
+        if not info['T'] or info['T'] <= 0:
+            info['note'] = 'no trapped ratio typed: atmospheric kept'
+            info['T'] = None
+            return steps_c, plateau, info
+    if not any(s.get('iso_nx') for s in raw_steps):
+        info['note'] = 'the steps carry no isochron ratios: atmospheric kept'
+        info['T'] = None
+        return steps_c, plateau, info
+    raw_t = _trapped_steps(raw_steps, info['T'], info['sT'] or 0.0,
+                           cfg.get('lambdaYr', LAMBDA_DEFAULT))
+    steps_c = add_cumulative(_compute_steps_with_age_mode(raw_t, cfg))
+    plateau = find_plateau(steps_c, cfg)
+    # aliquots on one typed ratio share its error; an intercept is the aliquot's own
+    info['key'] = (('value', info['T'], info['sT']) if mode == 'value'
+                   else ('isochron', id(raw_steps)))
+    if plateau:
+        d = _trapped_dtdT(steps_c, plateau, cfg)
+        e = abs(d) * (info['sT'] or 0.0)
+        plateau.update(e1s_trapped=e, dtdT=d, trap_sT=info['sT'] or 0.0,
+                       trap_key=info['key'])
+        for k in ('e1s_ana', 'e1s_int', 'e1s_ext'):
+            if plateau.get(k) is not None:
+                plateau[k] = math.hypot(plateau[k], e)
+    return steps_c, plateau, info
+
+
+def _trapped_note(r_dict, sig_scale, sig_lbl):
+    """Combined-row note: how many aliquots are on a trapped ratio of their own
+    and what it adds to the error."""
+    n = (r_dict or {}).get('n_trapped')
+    if not n:
+        return ''
+    return (f"{n} aliquot{'s' if n > 1 else ''} on a trapped 40Ar/36Ar other than air "
+            f"(±{r_dict.get('e1s_trapped', 0.0) * sig_scale:.4f} Ma {sig_lbl} of the error)")
+
+
+def _trapped_preset(cfg):
+    """The trapped ⁴⁰Ar/³⁶Ar an aliquot was set to in normal mode (kept in its
+    saved cfg), air included, as its own setting in the stack; None for a file
+    that never had one (it follows the stack's setting)."""
+    if (cfg or {}).get('trapped') in ('air', 'isochron', 'value'):
+        return {k: cfg.get(k, _SESSION_CFG_DEFAULTS[k]) for k in _TRAPPED_KEYS}
+    return None
+
+
+def _trapped_cells(info):
+    """Export cells: trapped 40Ar/36Ar, its 1σ and where it came from."""
+    if not info or not info.get('T'):
+        note = (info or {}).get('note', '')
+        return ['', '', _TRAPPED_LABEL['air'] + (f' ({note})' if note else '')]
+    src = _TRAPPED_LABEL[info['mode']]
+    if info['mode'] == 'isochron':
+        src += f" (n = {info['n']}, MSWD = {info['mswd']:.2f})"
+    if info.get('note'):
+        src += f"; {info['note']}"
+    return [f"{info['T']:.2f}", f"{info['sT']:.2f}" if info.get('sT') else '', src]
+
+
 def _plateau_summary(p, eff):
     """The plateau of an aliquot as saved in an .ararstack: its age and 1σ
     tiers, the plateau step window ('pset'), and the J its mean R was turned
@@ -1190,6 +1376,36 @@ def _show_r_standard(cfg):
             and (cfg.get('rStd') or 0.0) == _SESSION_CFG_DEFAULTS['rStd']):
         return False
     return None
+
+
+def _file_flux_text(items):
+    """What the Imported-ages panel says the ages carry: the J and R standard
+    of the file(s), from [(cfg, steps)].  One value is shown with its 1σ, a
+    spread over sessions as a range; '' when no file gives either."""
+    js, rs = [], []
+    for cfg, steps in items:
+        c = dict(cfg or {}, ageFluxMode='imported')
+        J, rel = _aged_J(c, steps or [])
+        if J:
+            js.append((J, rel * 100.0))
+        r = cfg.get('rStd') or 0.0
+        if r > 0 and _show_r_standard(c) is None:
+            e = cfg.get('rStdErrPct') or 0.0
+            pct = e if cfg.get('rStdErrMode', 'pct') == 'pct' else e / r * 100.0
+            rs.append((from_fcs_r(r, cfg), pct))
+
+    def one(name, vals, dec):
+        if not vals:
+            return None
+        lo, hi = min(v for v, _ in vals), max(v for v, _ in vals)
+        if hi - lo <= 1e-12 * hi:
+            pct = vals[0][1]
+            return f"{name} = {vals[0][0]:.{dec}g}" + (f" ± {pct:.3g} % (1σ)" if pct else '')
+        return f"{name} = {lo:.{dec}g} to {hi:.{dec}g} (one per sample)"
+    parts = [t for t in (one('J', js, 10), one('R standard', rs, 10)) if t]
+    if not parts:
+        return ''
+    return "The imported ages use, from the file:\n" + '\n'.join(parts)
 
 
 def _export_j_cells(cfg):
@@ -1701,7 +1917,7 @@ class PlateauCanvas(FigureCanvas):
                        linestyle=(0, (5, 3)), zorder=1)
         _af2 = f'.{age_dec}f'
         ax.text(0.99, 0.02,
-                f"Total-gas age:  {ia:{_af2}} \u00b1 {e_show:{_af2}} Ma ({sig_lbl})",
+                f"Total-gas age:  {ia:{_af2}} \u00b1 {e_show:{_af2}} Ma ({sig_lbl}, analytical)",
                 ha='right', va='bottom', fontsize=8, color='#666',
                 transform=ax.transAxes, clip_on=True, zorder=5)
 
@@ -2824,6 +3040,9 @@ class _StackFluxHost(FluxHost):
         cfg = sess.get('cfg', {})
         return (cfg.get('disk_id'), cfg.get('hole_id'))
 
+    def item_irradiation(self, sess):
+        return cfg_irradiation(sess.get('cfg', {}))
+
     def get_override(self, row, sess):
         return self.win._flux_override.get(row, 'auto')
 
@@ -3277,6 +3496,9 @@ class _SingleFluxHost(FluxHost):
         cfg = self.win.cfg
         return (cfg.get('disk_id'), cfg.get('hole_id'))
 
+    def item_irradiation(self, _item):
+        return cfg_irradiation(self.win.cfg)
+
     def get_override(self, row, _item):
         return self._ov
 
@@ -3290,7 +3512,7 @@ class _SingleFluxHost(FluxHost):
         if ov == 'auto':
             cfg = self.win.cfg
             m = self.win._flux_auto_match(cfg.get('disk_id'), cfg.get('hole_id'),
-                                          cfg.get('irradiation'))
+                                          cfg_irradiation(cfg))
             if m is None:
                 return None
             (irr, disk), idx = m
@@ -3356,6 +3578,9 @@ class _CarouselFluxHost(FluxHost):
     def item_disk_hole(self, slot):
         cfg = slot.get('cfg', {})
         return (cfg.get('disk_id'), cfg.get('hole_id'))
+
+    def item_irradiation(self, slot):
+        return cfg_irradiation(slot.get('cfg', {}))
 
     def _resolve(self, slot, ov):
         if ov == 'none':
@@ -3805,22 +4030,27 @@ class PlateauWindow(QMainWindow):
             "Aliquots (double-click name to rename):"))
 
         self.sample_tree = QTreeWidget()
-        self.sample_tree.setColumnCount(5)
+        self.sample_tree.setColumnCount(6)
         self.sample_tree.setHeaderLabels(
-            ['#', 'Sample / Label', 'Age ±2σ (Ma)', '✕', 'J grp'])
+            ['#', 'Sample / Label', 'Age ±2σ (Ma)', '✕', 'J grp', 'Trapped'])
+        self.sample_tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.sample_tree.customContextMenuRequested.connect(self._on_tree_menu)
         self.sample_tree.setToolTip(
             '✕ column: check the box to exclude an aliquot from the combined plateau age.\n'
             'The aliquot is still displayed on the plot but greyed out.\n\n'
             'J grp: without a loaded disk flux, sessions with the same label are\n'
             'taken to share J (ρ = 1), so their J error does not average down.\n'
             'Filled in from the disk letter of the irradiation label\n'
-            '(e.g. "9E19-25" → "9E"); type the same label on sessions from one disk.')
+            '(e.g. "9E19-25" → "9E"); type the same label on sessions from one disk.\n\n'
+            'Trapped: the ⁴⁰Ar/³⁶Ar each aliquot\'s ⁴⁰Ar* is taken against (± 1σ).\n'
+            'atm: as reduced in the file. Right-click aliquots to set their own.')
         _sth = self.sample_tree.header()
         _sth.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         _sth.setSectionResizeMode(1, QHeaderView.Stretch)
         _sth.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         _sth.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         _sth.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        _sth.setSectionResizeMode(5, QHeaderView.ResizeToContents)
         self.sample_tree.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.sample_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.sample_tree.itemChanged.connect(self._on_tree_name_edited)
@@ -3949,31 +4179,61 @@ class PlateauWindow(QMainWindow):
         _disp_l.addWidget(self._rb_disp_1s)
         _disp_l.addStretch()
         form.addRow("Display errors as:", _disp_w)
-        _disp_w = QWidget()
-        _disp_l = QHBoxLayout(_disp_w)
-        _disp_l.setContentsMargins(0, 0, 0, 0)
-        _disp_l.setSpacing(12)
         self._sp_ageDec = QSpinBox()
         self._sp_ageDec.setRange(0, 4)
         self._sp_ageDec.setValue(self.cfg.get('ageDec', 2))
         self._sp_ageDec.setFixedWidth(60)
         self._sp_ageDec.setToolTip("Decimal places for age and error values in table, plot, and summary")
         self._sp_ageDec.valueChanged.connect(self._on_cfg)
-        _disp_l.addWidget(self._sp_ageDec)
-        _disp_l.addStretch()
-        form.addRow("Decimals:", _disp_w)
         self._cb_ratio = QComboBox()
         self._cb_ratio.addItem("Ca/K", 'cak')
         self._cb_ratio.addItem("K/Ca", 'kca')
         self._cb_ratio.setToolTip("Ratio panel and table column: Ca/K, or K/Ca = 1/(Ca/K). "
                                   "Steps with Ca/K ≤ 0 have no K/Ca and are left out.")
         self._cb_ratio.currentIndexChanged.connect(self._queue_redraw)
-        _ratio_w = QWidget()
-        _ratio_l = QHBoxLayout(_ratio_w)
-        _ratio_l.setContentsMargins(0, 0, 0, 0)
-        _ratio_l.addWidget(self._cb_ratio)
-        _ratio_l.addStretch()
-        form.addRow("Ratio:", _ratio_w)
+        self._cb_trapped = QComboBox()
+        self._cb_trapped.addItem("Atmospheric", 'air')
+        self._cb_trapped.addItem("Inverse isochron", 'isochron')
+        self._cb_trapped.addItem("Typed", 'value')
+        self._cb_trapped.setToolTip(
+            "The ⁴⁰Ar/³⁶Ar of the trapped argon each step's ⁴⁰Ar* is taken against.\n"
+            "Atmospheric: as reduced in the file (298.56 of Lee et al. 2006 for current files).\n"
+            "Inverse isochron: the intercept of the inverse isochron of the plateau steps, "
+            "for excess or fractionated argon (as ArArCALC). The plateau then leans on the "
+            "isochron: it is no independent check of it. Use it only for a well-defined "
+            "isochron whose intercept differs from air beyond its error.\n"
+            "Typed: a ratio and 1σ of your own.\n"
+            "Ages, %⁴⁰Ar*, plateau and total gas follow; the isochron does not depend on it. "
+            "The error of the ratio is added once to the plateau and total-gas ages.")
+        self._cb_trapped.currentIndexChanged.connect(self._on_cfg)
+        _row3 = QWidget()
+        _g3 = QGridLayout(_row3)
+        _g3.setContentsMargins(0, 4, 0, 0)
+        _g3.setHorizontalSpacing(12)
+        _g3.setVerticalSpacing(1)
+        for _c, (_t, _w) in enumerate((("Decimals", self._sp_ageDec),
+                                      ("Ratio", self._cb_ratio),
+                                      ("Trapped ⁴⁰Ar/³⁶Ar", self._cb_trapped))):
+            _g3.addWidget(QLabel(_t), 0, _c)
+            _g3.addWidget(_w, 1, _c)
+        _g3.setColumnStretch(3, 1)
+        form.addRow(_row3)
+        self._trapped_w = QWidget()
+        _tl = QHBoxLayout(self._trapped_w)
+        _tl.setContentsMargins(0, 0, 0, 0)
+        self._le_trappedVal = QLineEdit(f"{self.cfg.get('trappedVal', 298.56):g}")
+        self._le_trappedErr = QLineEdit(f"{self.cfg.get('trappedErr', 0.31):g}")
+        for _le in (self._le_trappedVal, self._le_trappedErr):
+            _le.setFixedWidth(70)
+            _le.editingFinished.connect(self._on_cfg)
+        _tl.addWidget(self._le_trappedVal)
+        _tl.addWidget(QLabel("± 1σ"))
+        _tl.addWidget(self._le_trappedErr)
+        _tl.addStretch()
+        self._lbl_trappedVal = QLabel("Typed ratio:")
+        form.addRow(self._lbl_trappedVal, self._trapped_w)
+        self._lbl_trappedVal.setVisible(False)
+        self._trapped_w.setVisible(False)
 
         self._lbl_flux_hd = _hd("Age & flux calibration")
         form.addRow(self._lbl_flux_hd)
@@ -4078,6 +4338,12 @@ class PlateauWindow(QMainWindow):
         self._rStdErr_w = _rStdErr_w
         self._lbl_rStdErr = QLabel("R std error:")
         _fb.addRow(self._lbl_rStdErr, self._rStdErr_w)
+
+        self._lbl_file_flux = QLabel('')
+        self._lbl_file_flux.setWordWrap(True)
+        self._lbl_file_flux.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._lbl_file_flux.setStyleSheet("color:#333; font-size:10px; border:none;")
+        _fb.addRow(self._lbl_file_flux)
 
         self._le_stdAge = QLineEdit(repr(self.cfg['stdAgeMa']))
         self._le_stdAge.setPlaceholderText("Ma, e.g. 28.176")
@@ -4489,7 +4755,7 @@ class PlateauWindow(QMainWindow):
             return
         cfg = self.cfg
         m = self._flux_auto_match(cfg.get('disk_id'), cfg.get('hole_id'),
-                                  cfg.get('irradiation'))
+                                  cfg_irradiation(cfg))
         if m is not None:
             (irr, disk), idx = m
             fx = self._disk_flux[(str(irr), str(disk))]
@@ -4881,7 +5147,7 @@ class PlateauWindow(QMainWindow):
             return None
         cfg = self._sessions[si].get('cfg', {})
         m = self._flux_auto_match(cfg.get('disk_id'), cfg.get('hole_id'),
-                                  cfg.get('irradiation'))
+                                  cfg_irradiation(cfg))
         if m is None:
             return None
         (irr, disk), idx = m
@@ -4911,10 +5177,9 @@ class PlateauWindow(QMainWindow):
     def _update_all(self):
         self._show_route_line()
         eff          = self._effective_single_cfg()
-        steps        = _compute_steps_with_age_mode(self.raw_steps, eff)
-        self.steps_c = add_cumulative(steps)
-        self.plateau = find_plateau(self.steps_c, eff)
+        self.steps_c, self.plateau, self._trapped = _steps_and_plateau(self.raw_steps, eff)
         self.pset    = set(self.plateau['ois']) if self.plateau else set()
+        self._update_file_flux_label()
         # Cache plateau into active carousel slot so it's preserved on switch
         if 0 <= self._carousel_idx < len(self._carousel):
             self._carousel[self._carousel_idx]['plateau'] = self.plateau
@@ -5037,10 +5302,18 @@ class PlateauWindow(QMainWindow):
         ir = integrated_age(self.steps_c, self.cfg.get('lambdaYr', LAMBDA_DEFAULT))
 
         parts = []
+        # the trapped argon every age below is taken against
+        # the inverse-isochron intercept of the plateau steps, whichever
+        # trapped ratio the ages are taken against
+        it = _isochron_trapped(self.steps_c, self.plateau) if self.steps_c else None
+        if it is not None:
+            parts.append(f"Trapped ⁴⁰Ar/³⁶Ar: {it[0]:.1f} ± {it[1] * sig_scale:.1f}")
+        elif self.raw_steps:
+            parts.append("Trapped ⁴⁰Ar/³⁶Ar: —")
         if ir:
             e_show = ir['sem'] * sig_scale          # sem is 1σ
             parts.append(
-                f"Total-gas age: {ir['mean']:{_af}} \u00b1 {e_show:{_af}} Ma ({sig_lbl})")
+                f"Total-gas age: {ir['mean']:{_af}} \u00b1 {e_show:{_af}} Ma ({sig_lbl}, analytical)")
         if not self.plateau and self.raw_steps:
             parts.append("No plateau found: adjust the settings or force steps by hand")
 
@@ -5081,9 +5354,18 @@ class PlateauWindow(QMainWindow):
                 legend_title=f"Plateau age ± {sig_lbl} (internal)")
             if c_e1s_int is not None:
                 _af = f'.{_age_dec}f'
+                _tr_txt = ''
+                if c_r_dict.get('n_trapped'):
+                    _n_al = len([s for s in self._sessions if not s.get('excluded', False)])
+                    _tr_txt = (f"\nTrapped ⁴⁰Ar/³⁶Ar: {c_r_dict['n_trapped']} of {_n_al} "
+                               f"aliquots corrected, ±{c_r_dict.get('e1s_trapped', 0.0) * sig_scale:{_af}}"
+                               f" Ma ({sig_lbl}) of the error")
+                    if c_r_dict.get('method') in ('wm_ratio', 'age_space_fallback'):
+                        _tr_txt += ("\nn = steps: the corrected aliquots keep their full step "
+                                    "weight; n = aliquots weighs them by their corrected error")
                 self._lbl_stack_errors.setText(
                     f"Analytical: ±{c_e1s_ana * sig_scale:{_af}} Ma ({sig_lbl})\n"
-                    f"External: ±{c_e1s_ext * sig_scale:{_af}} Ma ({sig_lbl})")
+                    f"External: ±{c_e1s_ext * sig_scale:{_af}} Ma ({sig_lbl})" + _tr_txt)
             else:
                 self._lbl_stack_errors.setText("")
             self._lbl_status.setText("")
@@ -5331,6 +5613,17 @@ class PlateauWindow(QMainWindow):
         for col in (8, 9):
             self.table.setColumnHidden(col, not show)
 
+    def _update_file_flux_label(self):
+        lbl = getattr(self, '_lbl_file_flux', None)
+        if lbl is None:
+            return
+        txt = ''
+        if (not self._stack_mode
+                and self.cfg.get('ageFluxMode', 'imported') == 'imported'):
+            txt = _file_flux_text([(self.cfg, getattr(self, 'raw_steps', None) or [])])
+        lbl.setText(txt)
+        lbl.setVisible(bool(txt))
+
     def _update_flux_ui(self):
         self._update_table_ratio_cols()
         if self._stack_mode:
@@ -5345,6 +5638,7 @@ class PlateauWindow(QMainWindow):
             w.setVisible(is_j)
         for w in (self._lbl_rStd, self._le_rStd, self._lbl_rStdErr, self._rStdErr_w):
             w.setVisible(is_ratio and not is_j)
+        self._update_file_flux_label()
         # FC age rows: visible in imported + ratio_R_std; hidden in ratio_J,
         # where the typed J sets the ages.  The FC age and its error still set
         # the external tier there (Calibration… changes them).
@@ -5420,6 +5714,16 @@ class PlateauWindow(QMainWindow):
             lambdaErrYr   = _f(self._le_lambdaErr,  LAMBDA_ERR),
             fullSystematics = (self._cb_externalMode.currentIndex() == 1),
         ))
+        # Trapped ⁴⁰Ar/³⁶Ar: in normal mode the aliquot on view only (it is
+        # kept in its carousel slot); in the stack the setting of every aliquot
+        # not set on its own (right-click in the list).
+        _trap = dict(trapped=self._cb_trapped.currentData(),
+                     trappedVal=_f(self._le_trappedVal, 298.56),
+                     trappedErr=_f(self._le_trappedErr, 0.0))
+        (self._global_cfg if self._stack_mode else self.cfg).update(_trap)
+        _typed = _trap['trapped'] == 'value'
+        self._lbl_trappedVal.setVisible(_typed)
+        self._trapped_w.setVisible(_typed)
         # In ratio_J mode the user controls J explicitly: the typed J must win
         # over any per-step j_val values baked into the imported file. jForce
         # is cleared for other modes so per-step values are preserved there.
@@ -5806,6 +6110,9 @@ class PlateauWindow(QMainWindow):
                         'cfg':   cfg_s,
                         'steps': _steps_to_disk(slot['raw_steps']),
                         'flux_hole': list(fh) if fh is not None else None,
+                        # the trapped ⁴⁰Ar/³⁶Ar the aliquot was set to here
+                        'trappedCfg': {k: cfg_s.get(k, _SESSION_CFG_DEFAULTS[k])
+                                       for k in _TRAPPED_KEYS},
                     }
                     # The plateau window, as the stack save stores it: without it
                     # the Age distribution tool cannot tell which steps are the plateau.
@@ -5813,8 +6120,7 @@ class PlateauWindow(QMainWindow):
                     if _pl is None and slot.get('raw_steps'):
                         # a slot never opened has no plateau yet: detect it the
                         # way opening it would
-                        _pl = find_plateau(add_cumulative(_compute_steps_with_age_mode(
-                            slot['raw_steps'], cfg_s)), cfg_s)
+                        _pl = _steps_and_plateau(slot['raw_steps'], cfg_s)[1]
                     _ps = _plateau_summary(_pl, cfg_s)
                     if _ps is not None:
                         entry['plateau'] = _ps
@@ -5822,7 +6128,8 @@ class PlateauWindow(QMainWindow):
                 with open(path, 'w', encoding='utf-8') as f:
                     json.dump({
                         'format':        'ararstack_v1',
-                        'global_cfg':    self._global_cfg,
+                        'global_cfg':    {k: v for k, v in self._global_cfg.items()
+                                          if k not in _TRAPPED_KEYS},
                         'stack_method':  self._stack_method,
                         'apply_flux_j':  True,
                         'sessions':      sess_list,
@@ -5972,7 +6279,26 @@ class PlateauWindow(QMainWindow):
             self._carousel_refresh_ui()
 
     # ── Aliquot carousel ─────────────────────────────────────────────────────
+    def _set_trapped_widgets(self, cfg):
+        """The Trapped ⁴⁰Ar/³⁶Ar choice and typed ratio of a cfg, no signals."""
+        self._cb_trapped.blockSignals(True)
+        i = self._cb_trapped.findData(cfg.get('trapped', 'air'))
+        self._cb_trapped.setCurrentIndex(max(i, 0))
+        self._cb_trapped.blockSignals(False)
+        for le, key in ((self._le_trappedVal, 'trappedVal'), (self._le_trappedErr, 'trappedErr')):
+            le.blockSignals(True)
+            le.setText(f"{cfg.get(key, _SESSION_CFG_DEFAULTS[key]):g}")
+            le.blockSignals(False)
+        _typed = cfg.get('trapped', 'air') == 'value'
+        self._lbl_trappedVal.setVisible(_typed)
+        self._trapped_w.setVisible(_typed)
+
     def _restore_cfg_to_widgets(self, cfg):
+        if not self._stack_mode:
+            self._set_trapped_widgets(cfg)
+        self._restore_cfg_to_widgets_rest(cfg)
+
+    def _restore_cfg_to_widgets_rest(self, cfg):
         """Apply cfg dict to all settings widgets (no recalc, no signals fired)."""
         for sp in (self._sp_minPct, self._sp_minN, self._sp_pCut, self._sp_ageDec):
             sp.blockSignals(True)
@@ -6064,7 +6390,7 @@ class PlateauWindow(QMainWindow):
         # Keys that describe one aliquot only: drop the previous slot's value
         # when this slot has none, so a J-mode jForce or another aliquot's
         # disk / hole id is not carried over (the hole id feeds the auto-match).
-        for k in ('jForce', 'disk_id', 'hole_id', 'irradiation'):
+        for k in ('jForce', 'disk_id', 'hole_id', 'irradiation') + _TRAPPED_KEYS:
             if k not in slot['cfg']:
                 self.cfg.pop(k, None)
         self.cfg.update(slot['cfg'])
@@ -6205,7 +6531,7 @@ class PlateauWindow(QMainWindow):
         plateau and the Age distribution tool."""
         cfg = slot.get('cfg', {})
         m = self._flux_auto_match(cfg.get('disk_id'), cfg.get('hole_id'),
-                                  cfg.get('irradiation'))
+                                  cfg_irradiation(cfg))
         if m is None:
             return None
         (irr, disk), idx = m
@@ -6653,6 +6979,9 @@ class PlateauWindow(QMainWindow):
         if hasattr(self, '_btn_calib_apply_all'):
             self._btn_calib_apply_all.setVisible(
                 (not enabled) and len(self._carousel) >= 2)
+        # the trapped choice shown: the stack's window setting, or the aliquot on view
+        if hasattr(self, '_cb_trapped'):
+            self._set_trapped_widgets(self._global_cfg if enabled else self.cfg)
 
         self._queue_redraw()
 
@@ -7649,6 +7978,7 @@ class PlateauWindow(QMainWindow):
         return dict(raw_steps=copy.deepcopy(self.raw_steps), cfg=self.cfg.copy(),
                     steps_c=list(self.steps_c), plateau=self.plateau,
                     pset=set(self.pset), flux=getattr(self, '_sp_flux_hole', None),
+                    trapped=getattr(self, '_trapped', None),
                     title=self.title_edit.text(), stack=self._stack_mode)
 
     def _restore_single_state(self, st):
@@ -7658,6 +7988,7 @@ class PlateauWindow(QMainWindow):
         self.plateau = st['plateau']
         self.pset = st['pset']
         self._sp_flux_hole = st['flux']
+        self._trapped = st.get('trapped')
         self._stack_mode = st['stack']
         self.title_edit.blockSignals(True)
         self.title_edit.setText(st['title'])
@@ -7688,9 +8019,7 @@ class PlateauWindow(QMainWindow):
         self.cfg.update(slot['cfg'])
         self._sp_flux_hole = slot.get('flux_hole')
         eff = self._effective_single_cfg()
-        self.steps_c = add_cumulative(
-            _compute_steps_with_age_mode(self.raw_steps, eff))
-        self.plateau = find_plateau(self.steps_c, eff)
+        self.steps_c, self.plateau, self._trapped = _steps_and_plateau(self.raw_steps, eff)
         self.pset = set(self.plateau['ois']) if self.plateau else set()
         self.title_edit.blockSignals(True)
         self.title_edit.setText(slot.get('title', ''))
@@ -8002,7 +8331,8 @@ class PlateauWindow(QMainWindow):
                     'Plateau age (Ma)',
                     f'±{sig_lbl} Ana (Ma)', f'±{sig_lbl} Int (Ma)', f'±{sig_lbl} Ext (Ma)',
                     'R_unk/R_std', f'±{sig_lbl} Ana R', f'±{sig_lbl} Int R', f'±{sig_lbl} Ext R',
-                    '%39Ar', 'MSWD', 'p', 'n steps', 'Manual'])
+                    '%39Ar', 'MSWD', 'p', 'n steps', 'Manual',
+                    'Trapped 40Ar/36Ar', '±1σ', 'Trapped from'])
         if plat:
             r = plat['r']
             _rr_p, _drdt_p = rr_from_age(r['mean'], _cfg_e)
@@ -8019,12 +8349,14 @@ class PlateauWindow(QMainWindow):
                         f"{r['mswd']:.3f}",
                         f"{r['prob']:.4f}",
                         plat['n'],
-                        'yes' if plat.get('forced') else 'no'])
+                        'yes' if plat.get('forced') else 'no',
+                        *_trapped_cells(getattr(self, '_trapped', None))])
         else:
-            w.writerow([plat_title] + [''] * 13)
+            w.writerow([plat_title] + [''] * 13
+                       + _trapped_cells(getattr(self, '_trapped', None)))
         w.writerow([])
-        w.writerow(['Total-gas age (Ma)', f'±{sig_lbl} (Ma)',
-                    'R_unk/R_std', f'±{sig_lbl} R',
+        w.writerow(['Total-gas age (Ma)', f'±{sig_lbl} analytical (Ma)',
+                    'R_unk/R_std', f'±{sig_lbl} analytical R',
                     'MSWD', 'p', 'n steps'])
         if ir:
             _rr_i, _drdt_i = rr_from_age(ir['mean'], _cfg_e)
@@ -8314,10 +8646,10 @@ class PlateauWindow(QMainWindow):
         the single plateau, and the carousel so all behave alike."""
         return match_flux_hole(self._disk_flux, disk, hole, irr)
 
-    def _flux_hole_matches(self, disk, hole):
+    def _flux_hole_matches(self, disk, hole, irr=None):
         """Every loaded disk-flux hole a sample's hole_id could be, as
         [((irr, disk_id), hole_idx), ...], before any disambiguation."""
-        return flux_hole_matches(self._disk_flux, disk, hole)
+        return flux_hole_matches(self._disk_flux, disk, hole, irr)
 
     def _flux_match_problems(self):
         """Stack aliquots a loaded disk flux is not matched to a hole, as
@@ -8332,6 +8664,8 @@ class PlateauWindow(QMainWindow):
             return warn, info
         disks = [str(k[1]).upper() for k in self._disk_flux]
         irrs = {str(k[0]).upper() for k in self._disk_flux}
+        irrs_named = {i for i in irrs if named_irradiation(i)}
+        irrs_unnamed = irrs - irrs_named
         for si, sess in enumerate(self._sessions):
             if sess.get('excluded', False):
                 continue
@@ -8342,13 +8676,17 @@ class PlateauWindow(QMainWindow):
             cfg = sess.get('cfg', {})
             hole = cfg.get('hole_id')
             disk = str(cfg.get('disk_id') or '').strip()
-            irr = str(cfg.get('irradiation') or cfg.get('irrad') or '').strip()
-            m = (self._flux_hole_matches(cfg.get('disk_id'), hole)
+            irr = str(cfg_irradiation(cfg) or '').strip()
+            m = (self._flux_hole_matches(cfg.get('disk_id'), hole, irr or None)
                  if hole not in (None, '') else [])
-            # the aliquot's own disk / irradiation is one the flux covers
-            ours = (bool(irr) and irr.upper() in irrs) or (bool(disk) and any(
-                d == disk.upper() or d.startswith(disk.upper() + ' ')
-                or disk.upper().startswith(d) for d in disks))
+            # the aliquot's own disk / irradiation is one the flux covers; an
+            # irradiation none of the named loaded disks has is not covered
+            other_irr = (named_irradiation(irr) and irrs_named
+                         and irr.upper() not in irrs_named and not irrs_unnamed)
+            ours = not other_irr and (
+                (bool(irr) and irr.upper() in irrs) or (bool(disk) and any(
+                    d == disk.upper() or d.startswith(disk.upper() + ' ')
+                    or disk.upper().startswith(d) for d in disks)))
             if ov != 'auto':
                 warn.append((name, 'its assigned hole is not in the loaded flux'))
             elif len(m) > 1:
@@ -8359,6 +8697,8 @@ class PlateauWindow(QMainWindow):
                              else f'hole {hole} not found on disk {disk or "?"}'))
             else:
                 pos = disk or str(hole or '') or 'no position'
+                if other_irr:
+                    pos = f'{irr} {pos}'
                 info[pos] = info.get(pos, 0) + 1
         return warn, info
 
@@ -8423,7 +8763,7 @@ class PlateauWindow(QMainWindow):
             return None
         cfg = sess.get('cfg', {})
         return self._flux_auto_match(cfg.get('disk_id'), cfg.get('hole_id'),
-                                     cfg.get('irradiation'))
+                                     cfg_irradiation(cfg))
 
     def _stack_systematics(self, used, ages):
         """(standard groups, n × k systematic components) for aliquot ages.
@@ -8457,8 +8797,7 @@ class PlateauWindow(QMainWindow):
                 ident=(position_ident(cfg.get('disk_id'), cfg.get('hole_id'),
                                       sess.get('j_grp'), self._eff_cfg_for(si))
                        or f'__sess_{si}'),
-                irr=(cfg.get('irradiation')
-                     or (cfg.get('constants') or {}).get('irradiation') or '')))
+                irr=cfg_irradiation(cfg) or ''))
         return j_correlation(pts, self._disk_flux)
 
     # what a disk-flux hole encodes: arar_math.flux_hole_R / flux_hole_J
@@ -8516,6 +8855,9 @@ class PlateauWindow(QMainWindow):
         else:
             if 0 <= si < len(self._sessions):
                 eff.update(self._extract_flux_cfg(self._sessions[si].get('cfg', {})))
+        # an aliquot set to its own trapped ⁴⁰Ar/³⁶Ar (right-click in the list)
+        if 0 <= si < len(self._sessions) and self._sessions[si].get('trappedCfg'):
+            eff.update(self._sessions[si]['trappedCfg'])
         return eff
 
     def _eff_cfg_for(self, si):
@@ -8621,6 +8963,12 @@ class PlateauWindow(QMainWindow):
                 cb_mode.setCurrentIndex(_i); break
         fb.addRow("Age source:", cb_mode)
         frame.cb_mode = cb_mode
+        frame.indices = list(group['indices'])
+        frame.lbl_file_flux = QLabel('')
+        frame.lbl_file_flux.setWordWrap(True)
+        frame.lbl_file_flux.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        frame.lbl_file_flux.setStyleSheet("color:#333; font-size:10px; border:none;")
+        fb.addRow(frame.lbl_file_flux)
 
         le_jVal = QLineEdit(f"{group['flux_cfg'].get('jVal', 1e-3):.8g}")
         lbl_jVal = QLabel("J value:")
@@ -8740,6 +9088,13 @@ class PlateauWindow(QMainWindow):
         for w in (frame.lbl_lambda, frame.le_lambda,
                   frame.lbl_lambdaErr, frame.le_lambdaErr):
             w.setVisible(is_ratio)   # λ needed for all R_unk modes
+        txt = ''
+        if not is_ratio:
+            txt = _file_flux_text([
+                (self._sessions[si].get('cfg', {}), self._sessions[si].get('raw_steps') or [])
+                for si in getattr(frame, 'indices', []) if 0 <= si < len(self._sessions)])
+        frame.lbl_file_flux.setText(txt)
+        frame.lbl_file_flux.setVisible(bool(txt))
 
     def _group_flux_overlays(self, g):
         """Disk-flux overlays of a group's sessions (None for a session on no
@@ -8911,9 +9266,8 @@ class PlateauWindow(QMainWindow):
             has_ratio = any(s.get('r4039', 0.0) > 0 for s in sess.get('raw_steps', []))
             if not has_ratio:
                 self._flux_no_ratio.add(sess.get('title', f'#{si+1}'))
-        steps = _compute_steps_with_age_mode(sess['raw_steps'], eff_cfg)
-        sess['steps_c'] = add_cumulative(steps)
-        sess['plateau'] = find_plateau(sess['steps_c'], eff_cfg)
+        sess['steps_c'], sess['plateau'], sess['trapped'] = _steps_and_plateau(
+            sess['raw_steps'], eff_cfg)
         sess['pset']    = (set(sess['plateau']['ois'])
                            if sess['plateau'] else set())
 
@@ -8923,7 +9277,7 @@ class PlateauWindow(QMainWindow):
         _age_dec = self._global_cfg.get('ageDec', 2)
         _af = f'.{_age_dec}f'
         self.sample_tree.setHeaderLabels(
-            ['#', 'Sample / Label', f'Age ±{sig_lbl} (Ma)', '✕', 'J grp'])
+            ['#', 'Sample / Label', f'Age ±{sig_lbl} (Ma)', '✕', 'J grp', 'Trapped'])
         expanded = {
             self.sample_tree.topLevelItem(i).data(0, Qt.UserRole)
             for i in range(self.sample_tree.topLevelItemCount())
@@ -8947,8 +9301,16 @@ class PlateauWindow(QMainWindow):
                      or (f'J={round(j_val, 6)}' if j_val > 0 else '')
                      or '')
             is_excl = sess.get('excluded', False)
+            tr = sess.get('trapped') or {}
+            trap_txt = f"{tr['T']:.1f} ± {tr['sT']:.1f}" if tr.get('T') else 'atm'
             top = QTreeWidgetItem(
-                ['', sess.get('title', f'#{i+1}'), age_txt, '', j_grp])
+                ['', sess.get('title', f'#{i+1}'), age_txt, '', j_grp, trap_txt])
+            _tip = (_TRAPPED_LABEL[tr['mode']] + ' (1σ)') if tr.get('T') else _TRAPPED_LABEL['air']
+            _tip += ('; set for this aliquot' if sess.get('trappedCfg')
+                     else '; the stack\'s setting')
+            if tr.get('note'):
+                _tip += f"\n{tr['note']}"
+            top.setToolTip(5, _tip)
             top.setData(0, Qt.UserRole, i)
             top.setText(0, str(i + 1))
             # Col 3: checkable exclusion box, checked = excluded from combined calc
@@ -8970,7 +9332,7 @@ class PlateauWindow(QMainWindow):
                 # Fold age ± error into col 2; col 3 left blank for steps
                 child = QTreeWidgetItem([
                     sym, s['label'],
-                    f"{s['age']:{_af}} ±{s['err1s'] * sig_scale:{_af}}", '', '',
+                    f"{s['age']:{_af}} ±{s['err1s'] * sig_scale:{_af}}", '', '', '',
                 ])
                 child.setData(0, Qt.UserRole, (i, j))
                 child.setFlags(
@@ -8979,7 +9341,7 @@ class PlateauWindow(QMainWindow):
                 fc = ('#c0392b' if status == 'excluded'
                       else '#1565c0' if status == 'forced'
                       else color if in_plat else '#555555')
-                for c in range(5):
+                for c in range(6):
                     child.setForeground(c, QColor(fc))
                 top.addChild(child)
             self.sample_tree.addTopLevelItem(top)
@@ -9075,6 +9437,17 @@ class PlateauWindow(QMainWindow):
         # scatter between aliquots.
         if self._stack_method == METHOD_GLS or self._wm_n_basis == 'aliquots':
             ages, s_ana, s_int, s_ext, used = [], [], [], [], []
+            # A trapped ratio typed for several aliquots moves all of them at
+            # once: its term leaves their tiers (it is no scatter between them)
+            # and is added once after the mean, (Σ ŵ_k ∂t_k/∂T)²·σ_T², ŵ the
+            # analytical weights.  An aliquot's own intercept is independent of
+            # the others' and stays in its tiers (and in the MSWD).
+            _keys = {}
+            for si in si_list:
+                p = self._sessions[si].get('plateau')
+                if p and p.get('e1s_trapped'):
+                    _keys.setdefault(p['trap_key'], []).append(si)
+            shared = {k for k, v in _keys.items() if len(v) > 1}
             for si in si_list:
                 p = self._sessions[si].get('plateau')
                 if not p:
@@ -9082,10 +9455,12 @@ class PlateauWindow(QMainWindow):
                 e_ana = p.get('e1s_ana')
                 if e_ana is None or e_ana <= 0:
                     continue
+                tr = p.get('e1s_trapped', 0.0) if p.get('trap_key') in shared else 0.0
+                strip = lambda e: math.sqrt(max(e * e - tr * tr, 1e-30))
                 ages.append(float(p['r']['mean']))
-                s_ana.append(e_ana)
-                s_int.append(p.get('e1s_int', e_ana))
-                s_ext.append(p.get('e1s_ext', p.get('e1s_int', e_ana)))
+                s_ana.append(strip(e_ana))
+                s_int.append(strip(p.get('e1s_int', e_ana)))
+                s_ext.append(strip(p.get('e1s_ext', p.get('e1s_int', e_ana))))
                 used.append(si)
             if len(ages) >= 1:
                 rho = self._build_stack_pcorr(used)
@@ -9095,6 +9470,20 @@ class PlateauWindow(QMainWindow):
                               ages, s_ana, s_int, s_ext,
                               standard_group=std_grp, p_corr=rho,
                               od_mode='threshold', sys_components=sysC)
+                w_hat = np.array([1.0 / e ** 2 for e in s_ana])
+                w_hat /= w_hat.sum()
+                var_sh = var_own = 0.0
+                for k, members in _keys.items():
+                    ps = [(used.index(si), self._sessions[si]['plateau'])
+                          for si in members if si in used]
+                    if k in shared:
+                        var_sh += (sum(w_hat[i] * p['dtdT'] for i, p in ps)
+                                   * ps[0][1]['trap_sT']) ** 2 if ps else 0.0
+                    else:
+                        var_own += sum((w_hat[i] * p['e1s_trapped']) ** 2 for i, p in ps)
+                if var_sh:
+                    for _t in ('sigma_ana', 'sigma_int', 'sigma_ext'):
+                        res[_t] = math.sqrt(res[_t] ** 2 + var_sh)
                 n_match = sum(1 for si in used
                               if self._flux_match_session(self._sessions[si], si))
                 r_dict = dict(
@@ -9102,7 +9491,9 @@ class PlateauWindow(QMainWindow):
                     prob=res['prob'], n=res['n'],
                     sem_raw=res['sigma_ana'] / res['mswd_scale'],
                     n_flux_matched=n_match, overdispersed=res['overdispersed'],
-                    mswd_scale=res['mswd_scale'])
+                    mswd_scale=res['mswd_scale'],
+                    n_trapped=sum(len(v) for v in _keys.values()),
+                    e1s_trapped=math.sqrt(var_sh + var_own))
                 if is_v:
                     od_txt = (f", overdispersion ±{res['overdispersion']*2:.4f} Ma (2σ)"
                               if res['overdispersed'] else "")
@@ -9236,7 +9627,25 @@ class PlateauWindow(QMainWindow):
             # internal and external tiers; the J (and λ) terms are not
             # MSWD-scaled.  The unscaled sF_bar here could give internal <
             # analytical.
-            sT_int_ma = math.sqrt((dT_dF * sF_scaled)**2 + var_J_yr) / 1e6
+            # Trapped ⁴⁰Ar/³⁶Ar: T moves every step of the aliquot(s) on it at
+            # once, like their J, so it is carried once per ratio:
+            # ∂F̄/∂T = Σ_{k on T} Êₖ·(∂R/∂T)ₖ·Jᵢ/J₁, added in quadrature; the
+            # step weights stay those of the analytical errors.
+            gT = {}
+            for si in si_list:
+                tr = self._sessions[si].get('trapped') or {}
+                if not tr.get('T') or not tr.get('sT'):
+                    continue
+                norm = sess_J[si][1] / J1 if J1 > 0 else 1.0
+                d = sum(Ek * s.get('dRdT', 0.0) * norm
+                        for Ek, s, ks in zip(E / np.sum(E), [x for k in si_list for x in by_si[k]],
+                                             F_si) if ks == si)
+                key = tr.get('key')
+                gT[key] = (gT.get(key, (0.0, tr['sT']))[0] + d, tr['sT'])
+            var_T_yr = sum((g * sT) ** 2 for g, sT in gT.values()) * dT_dF ** 2
+            sT_ana_ma = math.sqrt((dT_dF * sF_scaled) ** 2 + var_T_yr) / 1e6
+
+            sT_int_ma = math.sqrt((dT_dF * sF_scaled)**2 + var_J_yr + var_T_yr) / 1e6
 
             # External 1σ: internal ⊕ the calibration systematic
             # (systematic_components).  Mirrors _compute_tiers.
@@ -9255,6 +9664,9 @@ class PlateauWindow(QMainWindow):
                 sF_bar = sF_bar,
                 J1     = J1,
                 method = 'wm_ratio',
+                n_trapped = sum(1 for si in si_list
+                                if (self._sessions[si].get('trapped') or {}).get('T')),
+                e1s_trapped = math.sqrt(var_T_yr) / 1e6,
             )
             return r_dict, float(sT_ana_ma), float(sT_int_ma), float(sT_ext_ma)
 
@@ -9307,6 +9719,19 @@ class PlateauWindow(QMainWindow):
                           for k in np.where(si_w == si)[0]) * sess_J[si][2]
                       for si in si_list])
         var_j = float(g @ self._build_stack_pcorr(si_list) @ g)
+        gT = {}
+        for si in si_list:
+            tr = self._sessions[si].get('trapped') or {}
+            if not tr.get('T') or not tr.get('sT'):
+                continue
+            lam_si = effs[si].get('lambdaYr', LAMBDA_DEFAULT)
+            d = sum(w[k] * _step_dadT(all_steps[k], lam_si) for k in np.where(si_w == si)[0])
+            gT[tr.get('key')] = (gT.get(tr.get('key'), (0.0, tr['sT']))[0] + d, tr['sT'])
+        var_T = sum((d * sT) ** 2 for d, sT in gT.values())
+        e1s_ana = math.sqrt(e1s_ana ** 2 + var_T)
+        r['n_trapped'] = sum(1 for si in si_list
+                             if (self._sessions[si].get('trapped') or {}).get('T'))
+        r['e1s_trapped'] = math.sqrt(var_T)
         e1s_int = math.sqrt(e1s_ana**2 + var_j)
         cfgs_f = [effs[si] for si in si_w]
         C, _ = systematic_matrix([s['age'] for s in all_steps], cfgs_f)
@@ -9321,6 +9746,47 @@ class PlateauWindow(QMainWindow):
         return r, float(e1s_ana), float(e1s_int), float(e1s_ext)
 
     # ── Tree interactions ─────────────────────────────────────────────────────
+
+    def _on_tree_menu(self, pos):
+        """Right-click on aliquots: their own trapped ⁴⁰Ar/³⁶Ar."""
+        sel = sorted({it.data(0, Qt.UserRole) for it in self.sample_tree.selectedItems()
+                      if isinstance(it.data(0, Qt.UserRole), int)})
+        it = self.sample_tree.itemAt(pos)
+        if it is not None and isinstance(it.data(0, Qt.UserRole), int) \
+                and it.data(0, Qt.UserRole) not in sel:
+            sel = [it.data(0, Qt.UserRole)]
+        if not sel:
+            return
+        m = QMenu(self)
+        sub = m.addMenu(f"Trapped ⁴⁰Ar/³⁶Ar of {len(sel)} aliquot{'s' if len(sel) > 1 else ''}")
+        acts = {sub.addAction("Window setting"): None,
+                sub.addAction("Atmospheric"): dict(trapped='air'),
+                sub.addAction("Own inverse isochron"): dict(trapped='isochron'),
+                sub.addAction("Typed…"): 'typed'}
+        a = m.exec_(self.sample_tree.viewport().mapToGlobal(pos))
+        if a not in acts:
+            return
+        val = acts[a]
+        if val == 'typed':
+            t0 = (self._sessions[sel[0]].get('trappedCfg') or self._global_cfg)
+            T, ok = QInputDialog.getDouble(
+                self, "Trapped ⁴⁰Ar/³⁶Ar", "Ratio (one for all chosen aliquots):",
+                float(t0.get('trappedVal', 298.56)), 1.0, 1e5, 2)
+            if not ok:
+                return
+            sT, ok = QInputDialog.getDouble(self, "Trapped ⁴⁰Ar/³⁶Ar", "± 1σ:",
+                                            float(t0.get('trappedErr', 0.31)), 0.0, 1e4, 2)
+            if not ok:
+                return
+            val = dict(trapped='value', trappedVal=T, trappedErr=sT)
+        for si in sel:
+            if val is None:
+                self._sessions[si].pop('trappedCfg', None)
+            else:
+                self._sessions[si]['trappedCfg'] = dict(val)
+            self._stack_recompute(self._sessions[si])
+        self._stack_refresh_table()
+        self._queue_redraw()
 
     def _on_tree_name_edited(self, item, column):
         idx = item.data(0, Qt.UserRole)
@@ -9634,6 +10100,9 @@ class PlateauWindow(QMainWindow):
                 _fh = data.get('flux_hole')
                 if _fh:
                     self._flux_override[len(self._sessions)] = tuple(_fh)
+                _tc = _trapped_preset(sess['cfg'])
+                if _tc:
+                    sess['trappedCfg'] = _tc
                 # Append directly, skip per-file _update_flux_groups
                 self._sessions.append(sess)
                 loaded_any = True
@@ -9702,6 +10171,7 @@ class PlateauWindow(QMainWindow):
                     'steps':    _steps_to_disk(sess['raw_steps']),
                     'excluded': sess.get('excluded', False),
                     'plateau':  plat_summary,
+                    'trappedCfg': sess.get('trappedCfg'),
                 })
             disk_flux_data = serialize_disk_flux(self._disk_flux)
             # flux_override keys are ints (session indices), store as strings;
@@ -9757,11 +10227,14 @@ class PlateauWindow(QMainWindow):
             is_fresh   = (existing_n == 0)
 
             # Only restore global settings / UI when loading into an empty stack.
+            _by_stack = any('trappedCfg' in sd for sd in state.get('sessions', []))
             if is_fresh:
-                self._global_cfg.update(state.get('global_cfg', {}))
+                self._global_cfg.update({k: v for k, v in state.get('global_cfg', {}).items()
+                                         if _by_stack or k not in _TRAPPED_KEYS})
                 self._set_p40max(self._global_cfg.get('p40Max', 0.0))
                 for _k in ('minPct', 'minN', 'pCut', 'errMode', 'ageDec'):
                     self.cfg[_k] = self._global_cfg.get(_k, _SESSION_CFG_DEFAULTS.get(_k))
+                self._set_trapped_widgets(self._global_cfg)
                 for sp, key in [(self._sp_minPct,  'minPct'),
                                 (self._sp_minN,    'minN'),
                                 (self._sp_pCut,    'pCut'),
@@ -9795,6 +10268,10 @@ class PlateauWindow(QMainWindow):
                 ) if k in sess['cfg']}
                 # Restore aliquot-level exclusion (the × checkbox in the table)
                 sess['excluded'] = sd.get('excluded', False)
+                _tc = (sd['trappedCfg'] if 'trappedCfg' in sd
+                       else _trapped_preset(_sc))
+                if _tc:
+                    sess['trappedCfg'] = dict(_tc)
                 # Carousel saves (normal mode, 2+ aliquots) store each aliquot's
                 # hole on the session; an explicit flux_override below wins.
                 _fh = sd.get('flux_hole')
@@ -9958,7 +10435,7 @@ class PlateauWindow(QMainWindow):
                             f'±{sig_lbl} Ana (Ma)', f'±{sig_lbl} Int (Ma)', f'±{sig_lbl} Ext (Ma)',
                             'R_unk/R_std', f'±{sig_lbl} Ana R', f'±{sig_lbl} Int R', f'±{sig_lbl} Ext R',
                             '%39Ar', 'MSWD', 'p', 'n steps', 'J', '±J%', 'disk', 'hole',
-                            'In stack'])
+                            'In stack', 'Trapped 40Ar/36Ar', '±1σ', 'Trapped from'])
                 for si, sess in _inc:
                     title   = sess.get('title', f'#{si+1}')
                     p       = sess.get('plateau')
@@ -9989,10 +10466,12 @@ class PlateauWindow(QMainWindow):
                                     f"{p['r']['mswd']:.4f}",
                                     f"{p['r']['prob']:.4f}",
                                     p['n'], j_val, j_err, disk_id, hole_id,
-                                    'no' if sess.get('excluded', False) else 'yes'])
+                                    'no' if sess.get('excluded', False) else 'yes',
+                                    *_trapped_cells(sess.get('trapped'))])
                     else:
                         w.writerow([title, 'No plateau'] + [''] * 11 +
-                                   [j_val, j_err, disk_id, hole_id, 'no'])
+                                   [j_val, j_err, disk_id, hole_id, 'no']
+                                   + _trapped_cells(sess.get('trapped')))
                 w.writerow([])
 
                 # ── Per-aliquot isochron results ──────────────────────────────
@@ -10102,7 +10581,7 @@ class PlateauWindow(QMainWindow):
                                 ff(_drdt_v * _vi * sig_scale, 8) if _drdt_v else '',
                                 ff(_drdt_v * _vx * sig_scale, 8) if _drdt_v else '',
                                 f"{_vr['n']} aliquots",
-                                '', '', _od_str, ''])
+                                '', '', _od_str, _trapped_note(_vr, sig_scale, sig_lbl)])
 
                 # WM + √MSWD row, MSWD and p are the primary test statistics
                 _kr, _ka, _ki, _kx = _both[METHOD_WM]
@@ -10122,7 +10601,7 @@ class PlateauWindow(QMainWindow):
                                 ff(_drdt_k * _kx * sig_scale, 8) if _drdt_k else '',
                                 f"{_kr['n']} " + ('aliquots' if 'aliquots' in _k_method else 'steps'),
                                 f"{_kr['mswd']:.4f}", f"{_kr['prob']:.4f}",
-                                '', _k_note])
+                                '', '; '.join(t for t in (_k_note, _trapped_note(_kr, sig_scale, sig_lbl)) if t)])
 
                 w.writerow([])
 

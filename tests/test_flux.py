@@ -288,7 +288,13 @@ def test_flux_regression_import():
     for lab, want in [('C1', ('C', 1)), ('C-01', ('C', 1)), ('C 13', ('C', 13)),
                       ('E17', ('E', 17)), ('13', ('', 13)), ('Blank', None)]:
         assert fr.split_position_label(lab) == want, (lab, fr.split_position_label(lab))
-    ok('C1, C-01, C 13, E17, 13 and a name without a number')
+    for lab, want in [('2A1-25', ('A', 1)), ('2A13-25', ('A', 13)), ('9E17-25', ('E', 17))]:
+        assert fr.split_position_label(lab) == want, (lab, fr.split_position_label(lab))
+    ok('C1, C-01, C 13, E17, 13, 2A13-25 and a name without a number')
+    for holes, want in [([1, 2, 3, 4, 5, 6, 13], 13), ([1, 2, 3, 4, 6, 13], 13), ([1, 2, 3, 7], 7),
+                        ([1, 2], 7), ([1, 3, 5, 13], 13), (range(1, 9), 21), ([2, 17], 21)]:
+        assert f'({want} holes)' in fr.design_for_holes(holes), (holes, fr.design_for_holes(holes))
+    ok('the design from the monitor holes: 1-6 + 13 → 13, four in 1-7 → 7, more than seven → 21')
     rows, calib = fr.read_flux_monitors_export(PATH)
     assert [r['category'] for r in rows] == ['C1', 'C13', 'Blank', 'C2'] and rows[3]['R_sigma'] is None
     assert calib.startswith('Calibration for J:')
@@ -298,11 +304,10 @@ def test_flux_regression_import():
     w = fr.FluxRegressionCalculator()
     w.mode_r_radio.click()
     shown.clear()
-    w.import_flux_monitors_export(PATH)          # default 7-hole design: no hole 13
-    assert 'C13' in shown[-1][1][1] and 'design' in shown[-1][1][1]
-    ok('a hole the disk design does not have is reported, not imported')
     dw = w.disk_widgets[0]
-    dw.disk_combo.setCurrentText('2.5mm (13 holes)')
+    w.import_flux_monitors_export(PATH)          # an empty disk takes the design of its holes
+    assert dw.disk_combo.currentText() == '2.5mm (13 holes)' and '13 holes' in shown[-1][1][1]
+    ok('holes 1 and 13 set the 13-hole design')
     shown.clear()
     w.import_flux_monitors_export(PATH)
     assert len(w.disk_widgets) == 1 and dw.disk_label_edit.text() == 'C'
@@ -341,6 +346,27 @@ def test_flux_regression_import():
     ok('a label no disk has goes to a new disk when the others hold values')
     assert float(w.disk_widgets[0].table_widget.item(1, 3).text()) == 5.675
     ok('C2 goes to the existing disk C')
+
+    print('Package labels (2A1-25):')
+    P4 = os.path.join(TMP, 'export_pkg.xlsx')
+    write_export(P4, [(f'2A{h}-25', 5.67, 0.002) for h in (1, 2, 3, 4, 5, 6, 13)]
+                 + [(f'2F{h}-25', 5.67, 0.002) for h in (1, 2, 3, 7)]
+                 + [(f'2G{h}-25', 5.67, 0.002) for h in range(1, 10)])
+    wp = fr.FluxRegressionCalculator()
+    wp.mode_r_radio.click()
+    wp.import_flux_monitors_export(P4)
+    got = {d.disk_label_edit.text(): (d.disk_combo.currentText(), d.table_widget.rowCount())
+           for d in wp.disk_widgets}
+    assert got == {'A': ('2.5mm (13 holes)', 13), 'F': ('2.4mm (7 holes)', 7),
+                   'G': ('2.4mm (21 holes)', 21)}, got
+    assert wp.disk_widgets[0].table_widget.item(12, 0).text() == '2A13-25'
+    ok('disks A, F, G with 13-, 7- and 21-hole designs; 2A13-25 in hole 13')
+    P5 = os.path.join(TMP, 'export_2pkg.xlsx')
+    write_export(P5, [('2A1-25', 5.67, 0.002), ('9A1-25', 5.67, 0.002)])
+    shown.clear()
+    fr.FluxRegressionCalculator().import_flux_monitors_export(P5)
+    assert 'more than one package' in shown[-1][1][1]
+    ok('two packages in one export are refused, not merged')
 
     print('Not a ratio export:')
     P3 = os.path.join(TMP, 'values.xlsx')
@@ -698,6 +724,33 @@ def test_flux_regression_views():
     w.close()
 
 
+def test_flux_match_irradiation():
+    """A sample of one irradiation never takes J from a disk of another:
+    9C10-25 (25-OSU-09) must not match hole 10 of disk C of 25-OSU-02."""
+    import arar_math as am
+    print('Flux hole matching across irradiations:')
+    holes = [str(h) for h in range(1, 14)]
+    one = lambda: am.disk_flux_entry(holes, [0.00185] * 13, [1e-6] * 13, np.eye(13).tolist())
+    flux = {('25-OSU-02', d): one() for d in 'ABCD'}
+    cfg = dict(disk_id='C', hole_id='C10', constants=dict(irradiation='25-OSU-09'))
+    assert am.cfg_irradiation(cfg) == '25-OSU-09'
+    ok('the irradiation is read from the constants the converter writes')
+    assert am.match_flux_hole(flux, 'C', 'C10', am.cfg_irradiation(cfg)) is None
+    assert am.flux_hole_matches(flux, 'C', 'C10', '25-OSU-09') == []
+    ok('25-OSU-09 C10 does not take hole 10 of 25-OSU-02 disk C')
+    m = am.match_flux_hole(flux, 'C', 'C10', '25-osu-02')
+    assert m == (('25-OSU-02', 'C'), 9), m
+    ok('25-OSU-02 C10 does (case ignored)')
+    assert am.match_flux_hole(flux, 'C', 'C10', None) == (('25-OSU-02', 'C'), 9)
+    ok('a sample without an irradiation still matches by disk and hole')
+    flux2 = {('irradiation', d): one() for d in 'ABCD'}
+    assert am.match_flux_hole(flux2, 'C', 'C10', '25-OSU-09') == (('irradiation', 'C'), 9)
+    ok('a flux exported without an irradiation name still matches')
+    flux3 = {**flux, ('25-OSU-09', 'C'): one()}
+    assert am.match_flux_hole(flux3, 'C', 'C10', '25-OSU-09') == (('25-OSU-09', 'C'), 9)
+    ok('with both irradiations loaded, each sample takes its own')
+
+
 if __name__ == '__main__':
     test_reml_vs_metafor()
     test_weighted_mean_and_j()
@@ -710,4 +763,5 @@ if __name__ == '__main__':
     test_flux_monitors_calibration()
     test_flux_regression_route_chain()
     test_flux_regression_views()
+    test_flux_match_irradiation()
     print('ALL PASSED')

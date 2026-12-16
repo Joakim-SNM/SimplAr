@@ -1131,9 +1131,26 @@ def read_flux_monitors_export(path):
     return out, calib
 
 
+def design_for_holes(holes):
+    """The built-in disk design that the monitor holes of one disk point to:
+    holes 1-6 and 13 are the 13-hole disk, up to four monitors in holes 1-7 the
+    7-hole disk, more than seven monitors (or a hole above 13) the 21-hole disk."""
+    holes = set(holes)
+    if len(holes) > 7 or max(holes) > 13:
+        return "2.4mm (21 holes)"
+    if len(holes) <= 4 and max(holes) <= 7:
+        return "2.4mm (7 holes)"
+    return "2.5mm (13 holes)"
+
+
 def split_position_label(label):
     """(disk label, hole number) of a position such as 'C1', 'C-1', 'C 01' or
-    'E17'; ('', 13) for a bare number; None when it does not end in a number."""
+    'E17'; ('', 13) for a bare number; None when it does not end in a number.
+    A label as '2A13-25' (package, disk, hole, year) reads as the data converter
+    reads it: ('A', 13)."""
+    m = re.match(r'^\s*\d+([A-Za-z]+)0*(\d+)[\s_\-]+\d+\s*$', str(label))
+    if m:
+        return m.group(1), int(m.group(2))
     m = re.match(r'^\s*(.*?)[\s_\-]*0*(\d+)\s*$', str(label))
     if not m:
         return None
@@ -1444,11 +1461,13 @@ class FluxRegressionCalculator(QMainWindow):
         irr_row = QHBoxLayout()
         irr_row.addWidget(QLabel("Irradiation:"))
         self.irradiation_edit = QLineEdit()
-        self.irradiation_edit.setPlaceholderText("e.g. 9E11-25")
+        self.irradiation_edit.setPlaceholderText("e.g. 25-OSU-09")
         self.irradiation_edit.setToolTip(
             "Name of this irradiation. Holes on the same disk of one irradiation\n"
             "share J covariance; different disks or irradiations are independent.\n"
-            "Used to match samples when loading into the Plateau & isochron and Age distribution tools.")
+            "Used to match samples when loading into the Plateau & isochron and Age distribution tools:\n"
+            "write it as the samples' files name it (the converter takes it from ArArCALC),\n"
+            "so a sample of another irradiation never takes J from these disks.")
         irr_row.addWidget(self.irradiation_edit)
         self.export_flux_btn = QPushButton("Export flux config (.jflux)…")
         self.export_flux_btn.setToolTip(
@@ -3867,6 +3886,15 @@ class FluxRegressionCalculator(QMainWindow):
             QMessageBox.warning(self, "Nothing imported",
                                 "No category with a position name (e.g. C1) and a reported R.")
             return
+        packages = {m.group(1) for r in rows
+                    for m in [re.match(r'^\s*(\d+)[A-Za-z]+\d+[\s_\-]+\d+\s*$', str(r['category']))]
+                    if m}
+        if len(packages) > 1:
+            QMessageBox.warning(self, "Nothing imported",
+                                f"The export holds positions of more than one package "
+                                f"({', '.join(sorted(packages))}), whose disks share labels. "
+                                f"Export one package at a time.")
+            return
 
         def label(w):
             return w.disk_label_edit.text().strip().upper()
@@ -3896,6 +3924,13 @@ class FluxRegressionCalculator(QMainWindow):
         lines, recalculated, n = [], False, 0
         for d, items in by_disk.items():
             w = target[d]
+            design = None
+            if not has_values(w):       # a disk that holds values keeps its design
+                design = design_for_holes(h for h, _ in items)
+                if w.disk_combo.currentText() != design:
+                    w.disk_combo.setCurrentText(design)
+                else:
+                    design = None
             t = w.table_widget
             holes = []
             for hole, r in sorted(items, key=lambda h: h[0]):
@@ -3921,7 +3956,8 @@ class FluxRegressionCalculator(QMainWindow):
             if holes:
                 n += len(holes)
                 lines.append(f"Disk {w.disk_label_edit.text() or w.disk_number}: "
-                             f"hole {', '.join(holes)}")
+                             f"hole {', '.join(holes)}"
+                             + (f" (design set to {design})" if design else ""))
 
         msg = [f"{n} position(s) from {os.path.basename(path)}:"] + lines
         if self.regression_mode == MODE_R:

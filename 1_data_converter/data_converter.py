@@ -23,6 +23,7 @@ from PyQt5.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QHBoxLayout, QGroupBox,
     QRadioButton, QTableWidget, QTableWidgetItem, QHeaderView,
     QDialogButtonBox, QLabel, QAbstractItemView, QComboBox, QLineEdit, QPushButton,
+    QMessageBox,
 )
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QDoubleValidator
@@ -120,6 +121,26 @@ MASSSPEC_COLS = [
 ]
 _MASS_N_KEY = 12
 
+# ArArCALC's export of the flux-monitor (standard) analyses: one row per step,
+# the monitor's own ⁴⁰Ar*/³⁹Ar and J, no ages; the irradiation position is the
+# hole in brackets in Standard Name, e.g. 'FCT-NM (2D1-25)'.
+ARARCALC_MON_COLS = [
+    ("sample",     "Sample Name",  "Sample (grouping)"),
+    ("r4039",      "Ar40/39",      "⁴⁰Ar*/³⁹Ar ratio"),
+    ("r4039_sd",   "Ar40/39 SD",   "⁴⁰Ar*/³⁹Ar error"),
+    ("j_val",      "J-Value",      "J value"),
+    ("j_sd",       "J-Value SD",   "J error"),
+    ("filename",   "Filename",     "RunID"),
+    # ── optional ──
+    ("experiment", "Experiment",   "Experiment label"),
+    ("position",   "Standard Name", "Position (in brackets)"),
+    ("temp",       "Temperature",  "Step power"),
+    ("deselected", "Deselected",   "Deselected flag"),
+    ("exclusion",  "Exclusion",    "Excluded flag"),
+    ("lambda",     "Lambda",       "Decay constant"),
+]
+_MON_N_KEY = 6
+
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -185,9 +206,12 @@ def _run_id(row, col):
 # ── Format detection ──────────────────────────────────────────────────────────
 
 def detect_format(df: pd.DataFrame) -> str:
-    """Returns 'ararcalc', 'massspec', or '' if unrecognised."""
+    """Returns 'ararcalc', 'ararcalc_mon' (flux monitors), 'massspec', or ''
+    if unrecognised."""
     if "Sample Name" in df.columns and "Analysis Age" in df.columns:
         return "ararcalc"
+    if all(c in df.columns for c in ("Sample Name", "Ar40/39", "J-Value", "Standard Age")):
+        return "ararcalc_mon"
     if all(c in df.columns for c in ("Sample", "Age", "Age_Er", "Ar39_Moles")):
         return "massspec"
     return ""
@@ -428,6 +452,9 @@ def _convert_ararcalc_summary(df: pd.DataFrame, output_dir: str,
             disk_id=irr["disk_id"], hole_id=irr["hole_id"],
             stepSigma=1,
         )
+        if ar39_col not in grp.columns:
+            # equal step shares stand in for the missing ³⁹Ar: no total gas from them
+            cfg["ar39Missing"] = True
         _consts = _arc_constants_block(grp)
         if _consts:
             cfg["constants"] = _consts
@@ -448,6 +475,77 @@ def _convert_ararcalc_summary(df: pd.DataFrame, output_dir: str,
         written.append(out_path)
 
     return written, warnings
+
+
+# ── FORMAT 1b: ArArCALC flux-monitor export ─────────────────────────────────
+
+_POSITION = re.compile(r'\(([^()]*)\)\s*$')
+
+
+def _monitor_as_summary(df: pd.DataFrame, cm: dict) -> pd.DataFrame:
+    """The flux-monitor export in the columns of the summary export, so it
+    converts the same way.  The file has no ages: each step's is its
+    apparent age from its R, the crystal's J and λ, t = ln(1 + J·R)/λ.
+    Flux monitors uses only R and its error."""
+    def col(key, default):
+        c = cm.get(key, default)
+        return c if c in df.columns else None
+    out = pd.DataFrame(index=df.index)
+    for key, default, target in (("sample", "Sample Name", "Sample Name"),
+                                 ("experiment", "Experiment", "Experiment"),
+                                 ("r4039", "Ar40/39", "Analysis Ar40/39"),
+                                 ("r4039_sd", "Ar40/39 SD", "Analysis Ar40/39 SD"),
+                                 ("j_val", "J-Value", "J-Value"),
+                                 ("j_sd", "J-Value SD", "J-Value SD"),
+                                 ("filename", "Filename", "Filename"),
+                                 ("temp", "Temperature", "Analysis Temperature"),
+                                 ("lambda", "Lambda", "Lambda Total")):
+        c = col(key, default)
+        if c is not None:
+            out[target] = df[c]
+    for c in ("Date", "Time", "Standard Age", "Standard Age SD", "Standard Name",
+              "Material", "Irradiation", "MDF", "Sensitivity"):
+        if c in df.columns:
+            out[c] = df[c]
+    # position: the hole in brackets in Standard Name, else the vial (tray)
+    pc = col("position", "Standard Name")
+    pos = (df[pc].astype(str).str.extract(_POSITION, expand=False) if pc is not None
+           else pd.Series([None] * len(df), index=df.index))
+    if "Vial" in df.columns:
+        pos = pos.fillna(df["Vial"].astype(str))
+    out["Irradiation Label"] = pos.fillna("").str.strip()
+    # a step deselected or excluded in ArArCALC starts excluded
+    off = pd.Series(False, index=df.index)
+    for key, default in (("deselected", "Deselected"), ("exclusion", "Exclusion")):
+        c = col(key, default)
+        if c is not None:
+            off |= df[c].astype(str).str.strip().str.lower().isin(("true", "1", "yes", "y"))
+    out["Analysis Included"] = (~off).map({True: "true", False: "false"})
+    # the apparent age of each step, and its error from R alone
+    lam = (out["Lambda Total"].apply(_sf) if "Lambda Total" in out.columns
+           else pd.Series(_LAMBDA_DEFAULT, index=df.index))
+    lam = lam.where(lam > 0, _LAMBDA_DEFAULT)
+    R = out.get("Analysis Ar40/39", pd.Series(0.0, index=df.index)).apply(_sf)
+    sR = out.get("Analysis Ar40/39 SD", pd.Series(0.0, index=df.index)).apply(_sf)
+    # ArArCALC gives each monitor step the J of its own R, so every step's age
+    # would be the standard age: one J per crystal (the median of its steps)
+    # gives the ages their scatter, as in Plateau & isochron
+    keys = [c for c in ("Sample Name", "Experiment", "Irradiation Label") if c in out.columns]
+    for c in ("J-Value", "J-Value SD"):
+        if c in out.columns:
+            v = out[c].apply(_sf).where(lambda x: x > 0)
+            out[c] = v.groupby([out[k] for k in keys]).transform('median') if keys else v.median()
+    J = out.get("J-Value", pd.Series(0.0, index=df.index)).apply(_sf)
+    arg = 1.0 + J * R
+    ok = (arg > 0) & (J > 0)
+    out["Analysis Age"] = (arg.where(ok, 1.0).apply(math.log) / lam / 1e6).where(ok, 0.0)
+    out["Analysis Age SD"] = (J * sR / (lam * arg.where(ok, 1.0)) / 1e6).where(ok, 0.0)
+    return out
+
+
+def _convert_ararcalc_monitors(df: pd.DataFrame, output_dir: str,
+                               cm: dict, monitor: str = 'FCs') -> tuple:
+    return _convert_ararcalc_summary(_monitor_as_summary(df, cm), output_dir, {}, monitor)
 
 
 # ── FORMAT 2: Mass-spec raw ──────────────────────────────────────────────────
@@ -803,6 +901,9 @@ def _convert_mass_spec_raw(df: pd.DataFrame, output_dir: str,
             disk_id=irr["disk_id"], hole_id=irr["hole_id"],
             stepSigma=1,
         )
+        if ar39_col not in grp.columns:
+            # equal step shares stand in for the missing ³⁹Ar: no total gas from them
+            cfg["ar39Missing"] = True
         _consts = _constants_block(grp)
         if _consts:
             cfg["constants"] = _consts
@@ -828,6 +929,8 @@ def convert(input_path: str, output_dir: str, fmt: str, col_map: dict,
     df.columns = [str(c).strip() for c in df.columns]
     if fmt == "ararcalc":
         return _convert_ararcalc_summary(df, output_dir, col_map, monitor)
+    if fmt == "ararcalc_mon":
+        return _convert_ararcalc_monitors(df, output_dir, col_map, monitor)
     else:
         return _convert_mass_spec_raw(df, output_dir, col_map, fc_age_ma, fc_age_err_ma,
                                       monitor)
@@ -846,6 +949,7 @@ class ConvertDialog(QDialog):
         self.setMinimumWidth(520)
 
         self._df_cols    = set(df_cols)
+        self._df_order   = [str(c) for c in df_cols]
         self.fmt_result  = None
         self.col_result  = None
 
@@ -861,17 +965,22 @@ class ConvertDialog(QDialog):
         fg = QGroupBox("Import format")
         fl = QVBoxLayout(fg)
         self._rb_arar = QRadioButton("ArArCALC summary export")
+        self._rb_mon = QRadioButton("ArArCALC flux monitor export")
         self._rb_mass = QRadioButton("Mass Spec raw export")
         fl.addWidget(self._rb_arar)
+        fl.addWidget(self._rb_mon)
         fl.addWidget(self._rb_mass)
 
         if detected_fmt == "massspec":
             self._rb_mass.setChecked(True)
+        elif detected_fmt == "ararcalc_mon":
+            self._rb_mon.setChecked(True)
         else:
             self._rb_arar.setChecked(True)   # default / ararcalc
 
         det_label = {
             "ararcalc": "  (auto-detected: ArArCALC)",
+            "ararcalc_mon": "  (auto-detected: ArArCALC flux monitors)",
             "massspec":  "  (auto-detected: Mass Spec)",
             "":          "  (format not recognised: select it)",
         }.get(detected_fmt, "")
@@ -879,6 +988,7 @@ class ConvertDialog(QDialog):
             fl.addWidget(QLabel(det_label))
 
         self._rb_arar.toggled.connect(self._refresh_table)
+        self._rb_mon.toggled.connect(self._refresh_table)
         self._rb_mass.toggled.connect(self._refresh_table)
         root.addWidget(fg)
 
@@ -947,7 +1057,10 @@ class ConvertDialog(QDialog):
         row0.insertWidget(1, self._route_lbl, 1)
         self.setMinimumWidth(max(self.minimumWidth(), 620))
         n0 = QLabel("The monitor irradiated and the calibration of the file's J.\n"
-                    "ArArCALC files carry their own monitor age and λ; only the monitor is used.")
+                    "ArArCALC files carry their own monitor age and λ; only the monitor is used.\n"
+                    "This matters only if you use the file's imported ages and J. The steps' R values "
+                    "are copied unchanged, so work on R (Flux monitors, or J from a flux file) does "
+                    "not depend on it.")
         n0.setWordWrap(True)
         n0.setStyleSheet("color: #666; font-size: 10px;")
         cl0.addWidget(n0)
@@ -956,7 +1069,7 @@ class ConvertDialog(QDialog):
         self._show_src_route()
 
         # ── Column mapping table ─────────────────────────────────────────────
-        cg = QGroupBox("Column mapping: edit any cell to override")
+        cg = QGroupBox("Column mapping: choose the file's column for each role")
         cl = QVBoxLayout(cg)
 
         hint = QLabel("* required columns   (grey rows are optional)")
@@ -1021,7 +1134,8 @@ class ConvertDialog(QDialog):
         self._show_src_route()
 
     def _effective_fmt(self) -> str:
-        return "ararcalc" if self._rb_arar.isChecked() else "massspec"
+        return ("ararcalc" if self._rb_arar.isChecked() else
+                "ararcalc_mon" if self._rb_mon.isChecked() else "massspec")
 
     def _on_fc_ref_changed(self, idx: int):
         _, age, err = _FC_REFERENCES[idx]
@@ -1049,8 +1163,10 @@ class ConvertDialog(QDialog):
     def _refresh_table(self):
         fmt  = self._effective_fmt()
         self._fc_group.setVisible(False)      # set with Calibration…
-        cols = ARARCALC_COLS if fmt == "ararcalc" else MASSSPEC_COLS
-        nkey = _ARAR_N_KEY  if fmt == "ararcalc" else _MASS_N_KEY
+        cols, nkey = {"ararcalc": (ARARCALC_COLS, _ARAR_N_KEY),
+                      "ararcalc_mon": (ARARCALC_MON_COLS, _MON_N_KEY)}.get(
+                          fmt, (MASSSPEC_COLS, _MASS_N_KEY))
+        self._nkey = nkey
 
         self._table.blockSignals(True)
         self._table.setRowCount(len(cols))
@@ -1066,15 +1182,17 @@ class ConvertDialog(QDialog):
                 role_item.setForeground(self._GREY)
             self._table.setItem(r, 0, role_item)
 
-            # Column name cell (editable); store internal key in UserRole
-            col_item = QTableWidgetItem(default)
-            col_item.setData(Qt.UserRole, key)
-            if not is_key:
-                col_item.setForeground(self._GREY)
-            self._table.setItem(r, 1, col_item)
+            # Column of the file: chosen from its columns (or typed)
+            cb = QComboBox()
+            cb.setEditable(True)
+            cb.addItems(['(none)'] + self._df_order)
+            cb.setCurrentText(default if default in self._df_cols else '(none)')
+            cb.setProperty('role_key', key)
+            cb.currentTextChanged.connect(lambda t, row=r: self._update_status(row, t))
+            self._table.setCellWidget(r, 1, cb)
 
             # Status indicator
-            self._update_status(r, default)
+            self._update_status(r, cb.currentText())
 
         self._table.blockSignals(False)
 
@@ -1090,13 +1208,31 @@ class ConvertDialog(QDialog):
         if item.column() == 1:
             self._update_status(item.row(), item.text().strip())
 
+    def column_choice(self, key):
+        """The file column chosen for a role, or '' for none."""
+        for r in range(self._table.rowCount()):
+            cb = self._table.cellWidget(r, 1)
+            if cb is not None and cb.property('role_key') == key:
+                t = cb.currentText().strip()
+                return '' if t == '(none)' else t
+        return ''
+
     def _accept(self):
         fmt = self._effective_fmt()
-        col_map = {}
+        col_map, unset = {}, []
         for r in range(self._table.rowCount()):
-            ci = self._table.item(r, 1)
-            if ci:
-                col_map[ci.data(Qt.UserRole)] = ci.text().strip()
+            cb = self._table.cellWidget(r, 1)
+            if cb is not None:
+                key = cb.property('role_key')
+                col_map[key] = self.column_choice(key)
+                if r < self._nkey and col_map[key] not in self._df_cols:
+                    unset.append(self._table.item(r, 0).text().rstrip(' *'))
+        if unset and QMessageBox.question(
+                self, "Data converter",
+                "No column of the file is chosen for:\n  " + "\n  ".join(unset)
+                + "\n\nThose values are left empty in the .arar files. Convert anyway?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
         self.fmt_result      = fmt
         self.col_result      = col_map
         self.fc_age_result   = self.fc_age_ma()
@@ -1111,7 +1247,7 @@ def list_groups(input_path: str) -> None:
     df  = pd.read_excel(input_path, header=_HEADER_ROW, engine="openpyxl")
     df.columns = [str(c).strip() for c in df.columns]
     fmt = detect_format(df)
-    sc  = "Sample Name" if fmt == "ararcalc" else "Sample"
+    sc  = "Sample Name" if fmt in ("ararcalc", "ararcalc_mon") else "Sample"
     ic  = "Irradiation Label" if fmt == "ararcalc" else "Irrad"
     df  = df[df[sc].notna() & (df[sc].astype(str).str.strip() != "nan")]
     has = ic in df.columns

@@ -213,7 +213,9 @@ def read_arar_rows(path, crystal_rule='auto', group_by='position'):
                 'imported_j':        None,   # J comes from R only, never the file's J
                 'imported_j_error':   None,
                 'power':            float(s['power']) if _finite(s.get('power')) else None,
-                'ar39':             float(s['pct39Ar']) if _finite(s.get('pct39Ar')) else None,
+                # a file converted without ³⁹Ar has equal step shares, not measured ones
+                'ar39':             (float(s['pct39Ar']) if _finite(s.get('pct39Ar'))
+                                     and not cfg.get('ar39Missing') else None),
                 'grain_id':         crystals[k],
                 'label':            str(s.get('label', '')),
                 'source':           os.path.basename(path),

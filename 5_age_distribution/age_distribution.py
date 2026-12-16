@@ -458,7 +458,7 @@ def parse_arar(path):
     return dict(name=name, raw_name=data.get('orig_title') or name,
                 **st, j_cfg=_file_j_cfg(cfg_src, steps),
                 disk_id=cfg_src.get('disk_id'), hole_id=cfg_src.get('hole_id'),
-                irradiation=cfg_src.get('irradiation') or cfg_src.get('irrad'),
+                irradiation=am.cfg_irradiation(cfg_src),
                 flux_hole=data.get('flux_hole'),
                 constants=dict(cfg_src.get('constants') or {}))
 
@@ -586,7 +586,7 @@ def parse_ararstack(path):
             has_window=bool(pset),
             **st, j_cfg=_file_j_cfg(merged, steps),
             disk_id=merged.get('disk_id'), hole_id=merged.get('hole_id'),
-            irradiation=merged.get('irradiation') or merged.get('irrad'),
+            irradiation=am.cfg_irradiation(merged),
             flux_hole=_stack_flux_hole(state, sd, idx),
             constants=dict(merged.get('constants') or {}),
         ))
@@ -699,7 +699,7 @@ def parse_ararstack_aliquots(path):
             ages=[0.0], unc=[0.0],     # placeholder; recomputed from R
             r_vals=[mR], r_uncs=[sR], manual=['auto'], j_cfg=jc,
             disk_id=cfg.get('disk_id'), hole_id=cfg.get('hole_id'),
-            irradiation=cfg.get('irradiation') or cfg.get('irrad'),
+            irradiation=am.cfg_irradiation(cfg),
             kca_vals=[float('nan')], kca_errs=[float('nan')],
             ar40_pct=[float('nan')], labels=[name], run_ids=[''],
             excluded=bool(sd.get('excluded', False)) or no_plateau, J=J_i, jfrac=jf,
@@ -1722,6 +1722,9 @@ class _ProbFluxHost(FluxHost):
 
     def item_disk_hole(self, s):
         return (s.disk_id, s.hole_id)
+
+    def item_irradiation(self, s):
+        return getattr(s, 'irradiation', None)
 
     def get_override(self, row, s):
         ov = getattr(s, '_flux_override', None)

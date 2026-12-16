@@ -476,15 +476,37 @@ def hole_candidates(disk, hole):
     return [h for h in cands if h and not (h in seen or seen.add(h))]
 
 
-def flux_hole_matches(disk_flux, disk, hole):
+def cfg_irradiation(cfg):
+    """The irradiation of a session cfg: the converter writes it under
+    'constants', older files at the top level."""
+    cfg = cfg or {}
+    return (cfg.get('irradiation') or cfg.get('irrad')
+            or (cfg.get('constants') or {}).get('irradiation') or None)
+
+
+def named_irradiation(irr):
+    """True for a real irradiation name; False for none, or the 'irradiation'
+    a .jflux gets when the Flux regression field was left empty."""
+    return str(irr or '').strip().upper() not in ('', 'NONE', 'IRRADIATION')
+
+
+def _same_irradiation(a, b):
+    return str(a).strip().upper() == str(b).strip().upper()
+
+
+def flux_hole_matches(disk_flux, disk, hole, irr=None):
     """Every loaded disk-flux hole a sample's hole_id could be, as
     [((irradiation, disk_id), hole_index), ...], before any disambiguation
-    (candidates from hole_candidates)."""
+    (candidates from hole_candidates).  When the sample's irradiation is
+    known, a disk of another irradiation is never a match; a disk loaded
+    without an irradiation still is."""
     if not disk_flux or hole is None:
         return []
     hole_cands = hole_candidates(disk, hole)
     matches = []
     for (kirr, kdisk), fx in disk_flux.items():
+        if named_irradiation(irr) and named_irradiation(kirr) and not _same_irradiation(kirr, irr):
+            continue
         for h in hole_cands:
             if h in fx['idx']:
                 matches.append(((kirr, kdisk), fx['idx'][h]))
@@ -497,12 +519,13 @@ def match_flux_hole(disk_flux, disk, hole, irr=None, preferred=None):
     irradiated in: ((irradiation, disk_id), hole_index), or None.
 
     Used by the Plateau & isochron and Age distribution tools alike.  Matching is
-    by HOLE; the disk name and irradiation only disambiguate when several loaded
-    holes share the number.  A tie is resolved by the user's preferred disk (if
-    one is set), then the same irradiation, then an exact disk-name match.  If
+    by HOLE, within the sample's own irradiation when it is known (a disk of
+    another irradiation never matches); the disk name only disambiguates when
+    several loaded holes share the number.  A tie is resolved by the user's
+    preferred disk (if one is set), then an exact disk-name match.  If
     that still leaves more than one (hole 17 on both 'E inner' and 'E outer'),
     it does not guess: None, and the user assigns the hole."""
-    matches = flux_hole_matches(disk_flux, disk, hole)
+    matches = flux_hole_matches(disk_flux, disk, hole, irr)
     if not matches:
         return None
     if len(matches) == 1:
@@ -511,14 +534,6 @@ def match_flux_hole(disk_flux, disk, hole, irr=None, preferred=None):
         for m in matches:
             if m[0] == tuple(preferred):
                 return m
-    if irr is not None:
-        irr_m = [m for m in matches if m[0][0] is None or str(m[0][0]) == str(irr)]
-        if len(irr_m) == 1:
-            return irr_m[0]
-        if irr_m:
-            matches = irr_m
-    if len(matches) == 1:
-        return matches[0]
     disk_s = str(disk) if disk else ''
     exact = [m for m in matches if str(m[0][1]).upper() == disk_s.upper()]
     if len(exact) == 1:

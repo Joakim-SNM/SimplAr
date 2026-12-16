@@ -496,6 +496,7 @@ def test_combiner_loads_files():
     btns = [b.text() for b in dlg.findChildren(QPushButton)]
     assert 'Apply' in btns and 'Close' in btns and not any('shown disk' in t for t in btns), btns
     assert dlg.tbl.horizontalHeaderItem(0).text() == 'Sample'
+    assert dlg.tbl.horizontalHeaderItem(1).text() == 'Irradiation' and dlg.tbl.isColumnHidden(1)
     dlg.close()
     ok('flux window: auto hole from Position, a picked hole replaces it, Apply and Close')
     # recalculated ages: one line per sample above the combined age
@@ -583,6 +584,62 @@ def test_one_J_everywhere():
     w._recompute_all_sessions()
     close(w._iso_J(w._eff_cfg_for(0), w._sessions[0]['steps_c']),
           am.cfg_J(w._eff_cfg_for(0))[0], 1e-15, 'stale jVal ignored')
+
+
+
+def test_converter_monitor_export():
+    print('Data converter: the ArArCALC flux-monitor export, and columns chosen by hand')
+    dc = load('1_data_converter/data_converter.py', 'dc_mon')
+    lam, t = 5.463e-10, 28.201
+    em1 = math.expm1(lam * t * 1e6)
+    rows = []
+    for exp, hole, Rs, off in (('25F1', '2D1-25', (8.26, 8.27, 8.25), (False, False, True)),
+                               ('25F2', '2A13-25', (8.51, 8.52), (False, False))):
+        for k, (R, o) in enumerate(zip(Rs, off)):
+            rows.append({'Filename': f'{exp}-{k}', 'Experiment': exp, 'Temperature': 3 + k,
+                         'Irradiation': '25-OSU-02', 'Vial': hole[1],
+                         'Sample Name': 'FCT-NM', 'Standard Name': f'FCT-NM ({hole})',
+                         'Standard Age': t, 'Standard Age SD': 0.023,
+                         'Ar40/39': R, 'Ar40/39 SD': 0.007,
+                         'J-Value': em1 / R, 'J-Value SD': em1 / R * 8e-4,   # J of its own R
+                         'Deselected': o, 'Exclusion': False, 'Lambda': lam})
+    d = tempfile.mkdtemp()
+    src = os.path.join(d, 'monitors.xlsx')
+    pd.DataFrame(rows).to_excel(src, index=False)
+    df = pd.read_excel(src)
+    assert dc.detect_format(df) == 'ararcalc_mon'
+    out, warn = dc.convert(src, os.path.join(d, 'out'), 'ararcalc_mon', {}, monitor='FCs')
+    assert len(out) == 2 and not warn, (out, warn)
+    docs = {json.load(open(f, encoding='utf-8'))['cfg']['hole_id']: json.load(open(f, encoding='utf-8'))
+            for f in out}
+    a = docs['D1']
+    assert [s['r4039'] for s in a['steps']] == [8.26, 8.27, 8.25]
+    assert [s['status'] for s in a['steps']] == ['normal', 'normal', 'excluded']
+    assert a['cfg']['stdAgeMa'] == t and a['cfg']['lambdaYr'] == lam
+    J = a['cfg']['jVal']
+    close(J, em1 / 8.26, 1e-12, 'one J per crystal: the median of its steps')
+    close(a['steps'][1]['age'], math.log1p(J * 8.27) / lam / 1e6, 1e-12, 'step age from R and that J')
+    assert set(docs) == {'D1', 'A13'}
+    ok('detected; R, exclusions, position and calibration carried over')
+    # no ³⁹Ar in this export: Flux monitors must not take the equal step
+    # shares for measured gas (a crystal's total gas would be a plain mean)
+    assert a['cfg'].get('ar39Missing') is True
+    fm = load('2_flux_monitors/flux_monitors.py', 'fm_mon')
+    cats, _info = fm.read_arar_rows([f for f in out if 'D1' in f][0])
+    assert all(r['ar39'] is None for rows in cats.values() for r in rows)
+    ok('no ³⁹Ar in the file: Flux monitors pools a crystal by inverse variance, not as total gas')
+    # the column of a role chosen by hand, from the file's columns
+    dlg = dc.ConvertDialog(src, list(df.columns), 'ararcalc_mon')
+    assert dlg._effective_fmt() == 'ararcalc_mon'
+    assert dlg.column_choice('r4039') == 'Ar40/39' and dlg.column_choice('lambda') == 'Lambda'
+    r = next(i for i in range(dlg._table.rowCount())
+             if dlg._table.cellWidget(i, 1).property('role_key') == 'r4039_sd')
+    cb = dlg._table.cellWidget(r, 1)
+    assert cb.findText('J-Value SD') >= 0
+    cb.setCurrentText('J-Value SD')
+    dlg._accept()
+    assert dlg.col_result['r4039_sd'] == 'J-Value SD' and dlg._table.item(r, 2).text() == '✓'
+    ok('each role offers the columns of the file; a choice by hand is used')
 
 
 def test_converter_file_from_R():
@@ -1392,6 +1449,228 @@ def test_stack_colours_chosen_and_opacity():
           'step line width')
 
 
+def test_imported_ages_show_file_flux():
+    print('Imported ages: the J and R standard of the file are shown:')
+    st = [dict(j_val=0.00183414668, j_err=8.01522099e-07)] * 3
+    cfg = dict(pl._SESSION_CFG_DEFAULTS, ageFluxMode='imported', rStd=8.457134,
+               rStdErrPct=0.0437, rStdErrMode='pct')
+    t = pl._file_flux_text([(cfg, st)])
+    assert 'J = 0.00183414668 ± 0.0437 %' in t and 'R standard = 8.457134 ± 0.0437 %' in t, t
+    ok('one sample: J and R standard with their 1σ')
+    t = pl._file_flux_text([(dict(cfg, rStd=pl._SESSION_CFG_DEFAULTS['rStd']), st)])
+    assert 'J = ' in t and 'R standard' not in t, t
+    ok('no R standard in the file: only J')
+    st2 = [dict(j_val=0.00273103708, j_err=6.08748166e-07)] * 3
+    t = pl._file_flux_text([(cfg, st), (dict(cfg, rStd=5.679756), st2)])
+    assert 'to' in t and 'one per sample' in t, t
+    ok('several samples on different J: the range')
+    import flux_dialog as fdl
+    w = pl.PlateauWindow(); w._toggle_stack_mode(True)
+    for k, irr in enumerate(('25-OSU-02', '25-OSU-09')):
+        c = dict(cfg, disk_id='C', hole_id='C10', constants=dict(irradiation=irr))
+        w._sessions.append({'title': f'a{k}', 'cfg': c, 'orig_title': f'a{k}', 'raw_steps': []})
+    dlg = fdl.FluxAssignDialog(w, pl._StackFluxHost(w))
+    assert [dlg.tbl.horizontalHeaderItem(i).text() for i in (0, 1)] == ['Session', 'Irradiation']
+    assert [dlg.tbl.item(r, 1).text() for r in (0, 1)] == ['25-OSU-02', '25-OSU-09']
+    assert not dlg.tbl.isColumnHidden(1) and dlg.tbl.item(0, 2).text() == 'C/C10'
+    dlg.close()
+    ok('Disk flux window: the irradiation of each aliquot after its name')
+    assert pl._file_flux_text([(dict(cfg, rStd=pl._SESSION_CFG_DEFAULTS['rStd']), [{}])]) == ''
+    ok('nothing in the file: nothing shown')
+
+
+def test_trapped_argon():
+    """Steps on a line with a trapped ⁴⁰Ar/³⁶Ar of 310 and ⁴⁰Ar*/³⁹Ar of 17,
+    reduced with air (298.56): the inverse-isochron intercept recovers 310 and
+    every step goes back to R = 17."""
+    import math
+    print('Trapped 40Ar/36Ar from the inverse isochron:')
+    lam, J, T0, R0 = 5.463e-10, 0.0018, 310.0, 17.0
+    raw = []
+    for k, x in enumerate(np.linspace(0.040, 0.058, 8)):
+        y = (1.0 - R0 * x) / T0
+        R = (1.0 - 298.56 * y) / x
+        a = math.log1p(J * R) / lam * 1e-6
+        raw.append(dict(label=chr(65 + k), pct39Ar=12.5, r4039=R, err_r4039=R * 2e-3,
+                        age=a, err1s=a * 2e-3, err2s=a * 4e-3, j_val=J, j_err=0.0,
+                        pct40=100.0 * (1.0 - 298.56 * y), status='normal',
+                        iso_nx=x, iso_nsx=x * 1e-3, iso_ny=y, iso_nsy=y * 1e-3, iso_iri=0.0))
+    cfg = dict(pl._SESSION_CFG_DEFAULTS, ageFluxMode='imported', lambdaYr=lam,
+               minPct=50.0, minN=3, pCut=5.0)
+    st, p, tr = pl._steps_and_plateau(raw, dict(cfg, trapped='air'))
+    assert tr is None
+    st, p, tr = pl._steps_and_plateau(raw, dict(cfg, trapped='value', trappedVal=298.56,
+                                                trappedErr=0.0))
+    assert max(abs(a['r4039'] - b['r4039']) for a, b in zip(st, raw)) < 1e-9
+    assert max(abs(a['age'] - b['age']) for a, b in zip(st, raw)) < 1e-9
+    ok('298.56 typed gives back the file: R and ages unchanged')
+    cfg_i = dict(cfg, trapped='isochron', minPct=10.0)
+    _st0, p0, _ = pl._steps_and_plateau(raw, dict(cfg_i, trapped='air'))
+    assert p0 is not None
+    st, p, tr = pl._steps_and_plateau(raw, cfg_i)
+    assert abs(tr['T'] - T0) < 1e-6 * T0, tr
+    assert all(abs(s['r4039'] - R0) < 1e-6 for s in st)
+    assert abs(p['r']['mean'] - math.log1p(J * R0) / lam * 1e-6) < 1e-6 and p['n'] == 8, p
+    ok('the intercept is 310, every step back on R = 17, one plateau of all 8 steps')
+    st, p, tr = pl._steps_and_plateau(raw, dict(cfg, trapped='value', trappedVal=T0,
+                                                trappedErr=3.0))
+    dadT = sum(J * s['dRdT'] / (lam * (1.0 + J * R0)) * 1e-6 / s['err1s'] ** 2 for s in st) \
+        / sum(1.0 / s['err1s'] ** 2 for s in st)
+    assert abs(p['e1s_trapped'] - abs(dadT) * 3.0) < 1e-12, (p['e1s_trapped'], dadT)
+    assert p['e1s_ana'] > p['e1s_trapped']
+    ir = pl.integrated_age(st, lam)
+    assert ir['sem'] > 0.5 * p['e1s_trapped']
+    ok('the 1σ of the ratio is added once to the plateau and total-gas ages')
+    cells = pl._trapped_cells(tr)
+    assert cells[:2] == ['310.00', '3.00'] and cells[2] == 'typed', cells
+    assert pl._trapped_cells(None)[2].startswith('atmospheric')
+    ok('export cells: the ratio, its 1σ and where it came from')
+    w = pl.PlateauWindow()
+    labels = [w._cb_trapped.itemData(i) for i in range(w._cb_trapped.count())]
+    assert labels == ['air', 'isochron', 'value'] and w._trapped_w.isHidden()
+    w._cb_trapped.setCurrentIndex(2)
+    assert not w._trapped_w.isHidden() and w.cfg['trapped'] == 'value'
+    w.close()
+    ok('Settings: Decimals, Ratio, Trapped side by side; a typed ratio opens its field')
+    # normal mode: the choice belongs to the aliquot on view, not the others
+    w = pl.PlateauWindow()
+    for k in range(2):
+        w._carousel.append(dict(raw_steps=_trap_steps(310.0, seed=k), orig_raw_steps=_trap_steps(310.0, seed=k),
+                                orig_calib_cfg={}, title=f'a{k}', orig_title=f'a{k}',
+                                cfg=dict(pl._SESSION_CFG_DEFAULTS, ageFluxMode='imported',
+                                         lambdaYr=lam, minPct=10.0)))
+    w._carousel_load_slot(0)
+    w._cb_trapped.setCurrentIndex(w._cb_trapped.findData('isochron'))
+    assert w._trapped and abs(w._trapped['T'] - 310.0) < 2.0
+    w._carousel_load_slot(1)
+    assert w._cb_trapped.currentData() == 'air' and w._trapped is None
+    w._carousel_load_slot(0)
+    assert w._cb_trapped.currentData() == 'isochron' and w._trapped['T']
+    assert w._global_cfg['trapped'] == 'air'
+    w._toggle_stack_mode(True)
+    assert w._cb_trapped.currentData() == 'air'
+    w._toggle_stack_mode(False)
+    assert w._cb_trapped.currentData() == 'isochron'
+    w.close()
+    ok('normal mode: the trapped choice changes the aliquot on view only')
+    # the normal-mode choice comes along into the stack
+    w._carousel_save_current()
+    path = os.path.join(tempfile.mkdtemp(), 'normal.ararstack')
+    _orig = pl.dfold.get_save_file_name
+    pl.dfold.get_save_file_name = lambda *a, **k: (path, '')
+    try:
+        w.save_session()
+    finally:
+        pl.dfold.get_save_file_name = _orig
+    w2 = pl.PlateauWindow(); w2._toggle_stack_mode(True)
+    QFileDialog.getOpenFileNames = staticmethod(lambda *a, **k: ([path], ''))
+    w2._stack_load()
+    assert [s.get('trappedCfg', {}).get('trapped') for s in w2._sessions] == ['isochron', 'air']
+    assert w2._sessions[0]['trapped']['T'] and w2._sessions[1].get('trapped') is None
+    # with the stack on the isochron, the aliquot left on air in normal mode stays on air
+    w2._cb_trapped.setCurrentIndex(w2._cb_trapped.findData('isochron'))
+    assert w2._sessions[1].get('trapped') is None
+    # a normal-mode save from before this: no per-aliquot entries, the stack
+    # setting in the file on the isochron; its cfgs decide
+    d = json.load(open(path, encoding='utf-8'))
+    for sd in d['sessions']:
+        sd.pop('trappedCfg')
+    d['global_cfg']['trapped'] = 'isochron'
+    json.dump(d, open(path, 'w', encoding='utf-8'))
+    w3 = pl.PlateauWindow(); w3._toggle_stack_mode(True)
+    w3._stack_load()
+    assert [s['trappedCfg']['trapped'] for s in w3._sessions] == ['isochron', 'air']
+    assert w3._sessions[1].get('trapped') is None and w3._global_cfg['trapped'] == 'air'
+    ok('into the stack: each aliquot keeps its normal-mode choice, air included')
+
+
+def _trap_steps(T0, R0=17.0, J=0.0018, lam=5.463e-10, seed=0, rel=1e-3):
+    """Steps on an inverse isochron with trapped ⁴⁰Ar/³⁶Ar T0 and ⁴⁰Ar*/³⁹Ar R0,
+    reduced (as a file would be) with air, 298.56."""
+    import math
+    rng = np.random.default_rng(seed)
+    out = []
+    for k, x in enumerate(np.linspace(0.040, 0.058, 8)):
+        y = (1.0 - R0 * x) / T0 * (1.0 + rel * rng.normal())
+        R = (1.0 - 298.56 * y) / x
+        a = math.log1p(J * R) / lam * 1e-6
+        out.append(dict(label=chr(65 + k), pct39Ar=12.5, r4039=R, err_r4039=R * 2e-3,
+                        age=a, err1s=a * 2e-3, err2s=a * 4e-3, j_val=J, j_err=0.0,
+                        pct40=100.0 * (1.0 - 298.56 * y), status='normal', caK=1.0, err_cak=0.01, power=float(k + 1),
+                        iso_nx=x, iso_nsx=x * rel, iso_ny=y, iso_nsy=y * rel, iso_iri=0.0))
+    return out
+
+
+def test_trapped_stack():
+    """Three aliquots on air and one with excess argon (310): only that one set
+    to its own isochron; a typed ratio shared by two aliquots counted once."""
+    import math
+    print('Trapped 40Ar/36Ar per aliquot in the stack:')
+    lam = 5.463e-10
+    w = pl.PlateauWindow(); w._toggle_stack_mode(True)
+    for k, T0 in enumerate((298.56, 298.56, 298.56, 310.0)):
+        cfg = dict(pl._SESSION_CFG_DEFAULTS, ageFluxMode='imported', lambdaYr=lam,
+                   minPct=50.0, minN=3)
+        w._sessions.append({'title': f'al{k}', 'cfg': cfg, 'orig_title': f'al{k}',
+                            'raw_steps': _trap_steps(T0, seed=k)})
+    w._global_cfg.update(lambdaYr=lam)
+    w._update_flux_groups(); w._recompute_all_sessions()
+    a_air = w._sessions[3]['plateau']['r']['mean']
+    w._sessions[3]['trappedCfg'] = dict(trapped='isochron')
+    w._recompute_all_sessions()
+    tr = [s.get('trapped') for s in w._sessions]
+    assert tr[:3] == [None] * 3 and abs(tr[3]['T'] - 310.0) < 2.0, tr[3]
+    a_iso = w._sessions[3]['plateau']['r']['mean']
+    a0 = w._sessions[0]['plateau']['r']['mean']
+    assert abs(a_iso - a0) < abs(a_air - a0) / 5, (a_air, a_iso, a0)
+    ok(f'only aliquot 4 corrected: T = {tr[3]["T"]:.1f}, its age back with the others')
+    w._stack_refresh_table()
+    col = [w.sample_tree.topLevelItem(i).text(5) for i in range(4)]
+    assert col[:3] == ['atm'] * 3 and col[3].startswith('309.') and ' ± ' in col[3], col
+    assert 'set for this aliquot' in w.sample_tree.topLevelItem(3).toolTip(5)
+    ok('Trapped column: atm ×3, the ratio of the corrected one')
+
+    w._stack_method, w._wm_n_basis = am.METHOD_WM, 'aliquots'
+    r, ea, ei, ex = w._combined_plateau()
+    p3 = w._sessions[3]['plateau']
+    s_ana = [w._sessions[i]['plateau']['e1s_ana'] for i in range(4)]
+    wh = np.array([1 / e ** 2 for e in s_ana]); wh /= wh.sum()
+    assert r['n_trapped'] == 1 and abs(r['e1s_trapped'] - wh[3] * p3['e1s_trapped']) < 1e-12
+    ok('n = aliquots: the intercept stays in aliquot 4\'s own error')
+
+    for i in (0, 1):
+        w._sessions[i]['trappedCfg'] = dict(trapped='value', trappedVal=298.56, trappedErr=3.0)
+    w._recompute_all_sessions()
+    ps = [w._sessions[i]['plateau'] for i in range(4)]
+    assert ps[0]['trap_key'] == ps[1]['trap_key'] != ps[3]['trap_key']
+    r, ea, ei, ex = w._combined_plateau()
+    s_ana = [math.sqrt(p['e1s_ana'] ** 2 - p['e1s_trapped'] ** 2) if i < 2 else p['e1s_ana']
+             for i, p in enumerate(ps)]
+    wh = np.array([1 / e ** 2 for e in s_ana]); wh /= wh.sum()
+    shared = (wh[0] * ps[0]['dtdT'] + wh[1] * ps[1]['dtdT']) * 3.0
+    own = wh[3] * ps[3]['e1s_trapped']
+    close(r['e1s_trapped'], math.hypot(shared, own), 1e-9, 'shared once + own')
+    indep = math.hypot(math.hypot(wh[0] * ps[0]['e1s_trapped'], wh[1] * ps[1]['e1s_trapped']), own)
+    assert r['e1s_trapped'] > indep
+    ok('a typed ratio on two aliquots: once, correlated (larger than if independent)')
+
+    w._wm_n_basis = 'steps'
+    r, ea, ei, ex = w._combined_plateau()
+    assert r['method'] == 'wm_ratio' and r['n_trapped'] == 3 and r['e1s_trapped'] > 0
+    assert ea >= r['e1s_trapped'] and ei >= ea
+    w._do_redraw()
+    assert 'full step weight' in w._lbl_stack_errors.text()
+    ok('n = steps: each ratio once, and the note that corrected aliquots keep full weight')
+
+    path = save_stack(w)
+    w2 = pl.PlateauWindow(); w2._toggle_stack_mode(True)
+    QFileDialog.getOpenFileNames = staticmethod(lambda *a, **k: ([path], ''))
+    w2._stack_load()
+    assert [s.get('trappedCfg', {}).get('trapped') for s in w2._sessions] == \
+        ['value', 'value', None, 'isochron']
+    ok('saved and loaded with the stack')
+
+
 if __name__ == '__main__':
     test_launcher_and_about()
     test_every_window_opens()
@@ -1408,6 +1687,10 @@ if __name__ == '__main__':
     test_error_modes()
     test_one_J_everywhere()
     test_converter_file_from_R()
+    test_converter_monitor_export()
+    test_imported_ages_show_file_flux()
+    test_trapped_argon()
+    test_trapped_stack()
     test_wendt_carl_threshold()
     test_stack_vs_probability()
     test_combiner_loads_files()

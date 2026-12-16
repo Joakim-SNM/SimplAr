@@ -80,6 +80,10 @@ class FluxHost:
         """(disk_id, hole_id) as read from the item's own metadata."""
         return (None, None)
 
+    def item_irradiation(self, item):
+        """The irradiation the item's file names, or None."""
+        return None
+
     def get_override(self, row, item):
         """Current assignment as 'auto' / 'none' / (irr, disk, hole)."""
         return 'auto'
@@ -178,7 +182,7 @@ class FluxAssignDialog(QDialog):
             'keeps its own R_std / J and is independent of the rows on the disk.')
         how.setWordWrap(True)
         rv.addWidget(how)
-        heads = [host.item_noun,
+        heads = [host.item_noun, 'Irradiation',
                  'disk/hole\nin file' if host.hole_source == 'the file' else host.hole_source,
                  'Hole', 'Matched R']
         if host.manual:
@@ -264,11 +268,15 @@ class FluxAssignDialog(QDialog):
         items = self.host.items()
         self.tbl.setRowCount(len(items))
         self._row_combos = []
+        any_irr = False
         for row, item in enumerate(items):
             disk_id, hole_id = self.host.item_disk_hole(item)
             ident = f'{disk_id or "?"}/{hole_id or "?"}'
             self.tbl.setItem(row, 0, self._ro(self.host.item_label(item)))
-            self.tbl.setItem(row, 1, self._ro(ident))
+            irr = self.host.item_irradiation(item)
+            any_irr = any_irr or bool(irr)
+            self.tbl.setItem(row, 1, self._ro(str(irr or '')))
+            self.tbl.setItem(row, 2, self._ro(ident))
             cb = QComboBox()
             for label, _v in choices:
                 cb.addItem(label)
@@ -276,10 +284,11 @@ class FluxAssignDialog(QDialog):
                                                   self.host.get_override(row, item)))
             cb.currentIndexChanged.connect(lambda _i, r=row: self._on_assign(r))
             self._row_combos.append((cb, choices))
-            self.tbl.setCellWidget(row, 2, cb)
+            self.tbl.setCellWidget(row, 3, cb)
             if self.host.manual:
                 self._manual_cells(row, item)
             self._update_match_cell(row)
+        self.tbl.setColumnHidden(1, not any_irr)    # no file here names one
         self.tbl.resizeColumnsToContents()
 
     def _manual_cells(self, row, item):
@@ -294,20 +303,20 @@ class FluxAssignDialog(QDialog):
             w.setFixedWidth(90)
             w.editingFinished.connect(lambda r=row: self._on_manual(r))
         kind.currentIndexChanged.connect(lambda _i, r=row: self._on_manual(r))
-        self.tbl.setCellWidget(row, 4, kind)
-        self.tbl.setCellWidget(row, 5, val)
-        self.tbl.setCellWidget(row, 6, err)
+        self.tbl.setCellWidget(row, 5, kind)
+        self.tbl.setCellWidget(row, 6, val)
+        self.tbl.setCellWidget(row, 7, err)
 
     def _on_manual(self, row):
         item = self.host.items()[row]
-        kind = self.tbl.cellWidget(row, 4).currentText()
+        kind = self.tbl.cellWidget(row, 5).currentText()
 
         def num(c):
             try:
                 return float(self.tbl.cellWidget(row, c).text().replace(',', '.'))
             except ValueError:
                 return None
-        v, e = num(5), num(6)
+        v, e = num(6), num(7)
         if kind in ('J', 'R') and v and v > 0 and e is not None and e >= 0:
             self.host.set_manual(row, item, (kind, v, e))
         else:
@@ -339,17 +348,17 @@ class FluxAssignDialog(QDialog):
                 txt = f'{fx["J"][i]:.8g}'
             else:
                 txt = '—'
-            self.tbl.setItem(row, 3, self._ro(txt))
+            self.tbl.setItem(row, 4, self._ro(txt))
         elif self.host.manual and self.host.get_manual(row, item):
             kind, v, e = self.host.get_manual(row, item)
-            self.tbl.setItem(row, 3, self._ro(f'manual {kind}'))
+            self.tbl.setItem(row, 4, self._ro(f'manual {kind}'))
         else:
             it = self._ro('not matched')
             it.setForeground(QColor('#c0392b'))
             it.setToolTip('No flux hole: this row keeps its own R_std / J and is '
                           'independent of the rows on the disk. Pick a '
                           'hole in the "Hole" column.')
-            self.tbl.setItem(row, 3, it)
+            self.tbl.setItem(row, 4, it)
 
     def _on_assign(self, row):
         cb, choices = self._row_combos[row]
