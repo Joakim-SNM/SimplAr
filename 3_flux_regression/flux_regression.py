@@ -98,6 +98,20 @@ def perturb_positions(coords, rng=np.random):
     return coords + rng.normal(0.0, 1.0, coords.shape) * (factor * sd)
 
 
+def design_matrix(coords, regression_type, complex_3d=False):
+    """Rows of the regression design at the positions coords: (x, y, 1) for
+    one disk ('individual'), (x, y, z, 1) for the 3D fit, and with complex_3d
+    the 3D plane plus the xz, yz, xy and xyz terms."""
+    c = np.atleast_2d(np.asarray(coords, float))
+    one = np.ones(len(c))
+    if regression_type == 'individual':
+        return np.column_stack([c[:, 0], c[:, 1], one])
+    x, y, z = c[:, 0], c[:, 1], c[:, 2]
+    if not complex_3d:
+        return np.column_stack([x, y, z, one])
+    return np.column_stack([x, y, z, one, x * z, y * z, x * y, x * y * z])
+
+
 def _wls(X, y, sigma):
     """Least-squares coefficients of y on X, weighted by 1/σ².  Falls back to
     unweighted least squares when any σ is not positive."""
@@ -174,18 +188,8 @@ class MonteCarloThread(QThread):
         self.finished.emit(np.array(results))
 
     def _fit_regression_model(self, coords_perturbed, values_perturbed):
-        n_points = len(coords_perturbed)
-
-        if not self.complex_3d:
-            X = np.column_stack([
-                coords_perturbed[:, 0], coords_perturbed[:, 1],
-                coords_perturbed[:, 2], np.ones(n_points)
-            ])
-        else:
-            x, y, z = coords_perturbed[:, 0], coords_perturbed[:, 1], coords_perturbed[:, 2]
-            X = np.column_stack([x, y, z, np.ones(n_points), x*z, y*z, x*y, x*y*z])
-
-        return _wls(X, values_perturbed, self.errors)
+        return _wls(design_matrix(coords_perturbed, '3d', self.complex_3d),
+                    values_perturbed, self.errors)
 
 
 class IndividualDiskMonteCarloThread(QThread):
@@ -225,8 +229,6 @@ class IndividualDiskMonteCarloThread(QThread):
             errors = np.array([d['j_error'] for d in standard_data])
 
         disk_results = []
-        n_points = len(coords_2d)
-
         rng = np.random.default_rng(MONTE_CARLO_SEED)
         for i in range(MONTE_CARLO_ITERATIONS):
             coords_perturbed = perturb_positions(coords_2d, rng)
@@ -235,8 +237,8 @@ class IndividualDiskMonteCarloThread(QThread):
             try:
                 with warnings.catch_warnings(), np.errstate(all='ignore'):
                     warnings.simplefilter('ignore')
-                    X = np.column_stack([coords_perturbed[:, 0], coords_perturbed[:, 1], np.ones(n_points)])
-                    coeffs = _wls(X, values_perturbed, errors)
+                    coeffs = _wls(design_matrix(coords_perturbed, 'individual'),
+                                  values_perturbed, errors)
                 disk_results.append(coeffs)
             except Exception:
                 continue
@@ -1709,10 +1711,7 @@ class FluxRegressionCalculator(QMainWindow):
         self.disk_widgets.remove(disk_widget)
         disk_widget.deleteLater()
 
-        # Remove the adjacent separator.
-        # Each non-first disk has a separator immediately before it in the layout.
-        # After the disk is gone, that separator sits at disk_layout_idx - 1.
-        # If this was the first disk (idx 0), the separator that followed it is now at idx 0.
+        # the separator before the disk (after it, for the first disk)
         sep_idx = disk_layout_idx - 1 if disk_layout_idx > 0 else 0
         if sep_idx < layout.count():
             sep_item = layout.itemAt(sep_idx)
@@ -1997,10 +1996,8 @@ class FluxRegressionCalculator(QMainWindow):
         for hole_data in disk_data['all_data']:
             x, y, z = hole_data['coordinates_3d']
 
-            # The Predicted columns always show the regression-plane output at this
-            # position: for standards and unknowns alike. For standards the measured
-            # value is stored in hole_data and used separately to compute the residual;
-            # for unknowns there is no measured value so the residual stays "N/A".
+            # Predicted: the fit at this position, monitors included; the
+            # residual needs a measured value, so unknowns show N/A
             pred_val, pred_err = self.predict_j_value(x, y, z)
             if pred_val is None:
                 j_pred = j_error = r_pred = r_error = None
@@ -2322,9 +2319,7 @@ class FluxRegressionCalculator(QMainWindow):
                                for s in standards], float)
         else:
             coords = np.array([s['coordinates_3d'] for s in standards], float)
-        X, _ = self._build_prediction_matrices(coords, 0.0, 0.0, 0.0,
-                                               regression_type, complex_3d)
-        return lack_of_fit(X, values, errors)
+        return lack_of_fit(design_matrix(coords, regression_type, complex_3d), values, errors)
 
     def _lack_of_fit_text(self, label, standards, regression_type, complex_3d):
         mswd, dof, scale = self._lack_of_fit(standards, regression_type, complex_3d)
@@ -2352,38 +2347,21 @@ class FluxRegressionCalculator(QMainWindow):
         else:
             coords_original = np.array([s['coordinates_3d'] for s in standards])
 
+        x_pred = design_matrix([[x, y, z]], regression_type, complex_3d)[0]
         predictions = []
         rng = np.random.default_rng(MONTE_CARLO_SEED)
         for _ in range(n_iterations):
             try:
                 coords_perturbed = perturb_positions(coords_original, rng)
                 values_perturbed = rng.normal(values, errors)
-
                 with warnings.catch_warnings(), np.errstate(all='ignore'):
                     warnings.simplefilter('ignore')
-                    X, x_pred = self._build_prediction_matrices(
-                        coords_perturbed, x, y, z, regression_type, complex_3d)
-                    coeffs = _wls(X, values_perturbed, errors)
+                    coeffs = _wls(design_matrix(coords_perturbed, regression_type, complex_3d),
+                                  values_perturbed, errors)
                 predictions.append(np.dot(x_pred, coeffs))
             except Exception:
                 continue
-
         return predictions
-
-    def _build_prediction_matrices(self, coords_perturbed, x, y, z, regression_type, complex_3d):
-        if regression_type == 'individual':
-            X = np.column_stack([coords_perturbed[:, 0], coords_perturbed[:, 1], np.ones(len(coords_perturbed))])
-            x_pred = np.array([x, y, 1])
-        elif not complex_3d:
-            X = np.column_stack([coords_perturbed[:, 0], coords_perturbed[:, 1], coords_perturbed[:, 2], np.ones(len(coords_perturbed))])
-            x_pred = np.array([x, y, z, 1])
-        else:
-            x_p, y_p, z_p = coords_perturbed[:, 0], coords_perturbed[:, 1], coords_perturbed[:, 2]
-            X = np.column_stack([x_p, y_p, z_p, np.ones(len(coords_perturbed)),
-                               x_p*z_p, y_p*z_p, x_p*y_p, x_p*y_p*z_p])
-            x_pred = np.array([x, y, z, 1, x*z, y*z, x*y, x*y*z])
-
-        return X, x_pred
 
     def _get_correct_standards_for_prediction(self, x, y, z, regression_type):
         """Return the standards list appropriate for the given regression type.
@@ -2447,10 +2425,8 @@ class FluxRegressionCalculator(QMainWindow):
 
         enabled = [w.get_disk_data() for w in self.disk_widgets]
         enabled = [dd for dd in enabled if dd['enabled']]
-        # A 3D fit is one model through the standards of every enabled disk,
-        # exactly as the results table predicts it; an 'individual' fit uses
-        # each disk's own standards.  The exported J
-        # must come from the same fit the table shows.
+        # the same fit the results table shows: a 3D fit through the monitors
+        # of every enabled disk, or each disk's own monitors
         is_global = rtype not in ('individual',)
 
         def _std_arrays(standards):
@@ -2643,31 +2619,12 @@ class FluxRegressionCalculator(QMainWindow):
                            regression_type, complex_3d, errors=None):
         """Fit one model to perturbed standards (weighted by 1/σ² when errors
         are given), predict J/R at every hole."""
-        n = len(coords_perturbed)
         if errors is None:
-            errors = np.ones(n)
-        if regression_type == 'individual':
-            X = np.column_stack([coords_perturbed[:, 0], coords_perturbed[:, 1], np.ones(n)])
-            coeffs = _wls(X, values_perturbed, errors)
-            P = np.array([[h['coordinates_2d'][0], h['coordinates_2d'][1], 1.0] for h in holes])
-            return P @ coeffs
-        if not complex_3d:
-            X = np.column_stack([coords_perturbed[:, 0], coords_perturbed[:, 1],
-                                 coords_perturbed[:, 2], np.ones(n)])
-            coeffs = _wls(X, values_perturbed, errors)
-            P = np.array([[h['coordinates_3d'][0], h['coordinates_3d'][1],
-                           h['coordinates_3d'][2], 1.0] for h in holes])
-            return P @ coeffs
-        xp, yp, zp = coords_perturbed[:, 0], coords_perturbed[:, 1], coords_perturbed[:, 2]
-        X = np.column_stack([xp, yp, zp, np.ones(n), xp*zp, yp*zp, xp*yp, xp*yp*zp])
-        coeffs = _wls(X, values_perturbed, errors)
-        P = np.array([[h['coordinates_3d'][0], h['coordinates_3d'][1], h['coordinates_3d'][2], 1.0,
-                       h['coordinates_3d'][0]*h['coordinates_3d'][2],
-                       h['coordinates_3d'][1]*h['coordinates_3d'][2],
-                       h['coordinates_3d'][0]*h['coordinates_3d'][1],
-                       h['coordinates_3d'][0]*h['coordinates_3d'][1]*h['coordinates_3d'][2]]
-                      for h in holes])
-        return P @ coeffs
+            errors = np.ones(len(coords_perturbed))
+        key = 'coordinates_2d' if regression_type == 'individual' else 'coordinates_3d'
+        coeffs = _wls(design_matrix(coords_perturbed, regression_type, complex_3d),
+                      values_perturbed, errors)
+        return design_matrix([h[key] for h in holes], regression_type, complex_3d) @ coeffs
 
     def predict_entire_disk(self):
         """Predict J and R values for an entire disk at specified height."""
@@ -2883,185 +2840,54 @@ class FluxRegressionCalculator(QMainWindow):
         progress_bar.setValue(100)
         return results
 
-    def cross_validate_individual(self, enabled_disks):
-        """
-        Cross-validate individual disk regressions using leave-one-out.
-
-        Each monitor is left out in turn and predicted from the other monitors
-        of its own disk, with the same Monte Carlo planar fit as the individual
-        regression.  Disks with fewer than 4 monitors are skipped.  RMSE, AIC
-        and the reduced χ² of the residuals are returned.
-
-        Returns:
-        --------
-        rmse, aic, total_params, chi_squared_stat : floats
-            Cross-validation metrics for model comparison
-        """
-        try:
-            all_residuals = []
-            all_predicted_errors = []
-            all_measurement_errors = []
-            total_params = 0
-            log_likelihood = 0
-
-            mode = getattr(self, 'regression_mode', MODE_J)
-
-            for disk_data in enabled_disks:
-                standards = disk_data['standard_data']
-                if len(standards) < 4:  # Need at least 4 standards for leave-one-out
+    def _leave_one_out(self, groups, regression_type, complex_3d, n_params):
+        """Leave-one-out over the monitors of each group: each monitor is
+        predicted from the others of its group with the Monte Carlo fit of
+        the regression (_run_monte_carlo_prediction).  Returns (RMSE, AIC,
+        reduced χ²) of the residuals, AIC with n_params parameters and the
+        prediction and measurement errors combined."""
+        mode = getattr(self, 'regression_mode', MODE_J)
+        vk, ek = ('r_value', 'r_error') if mode == MODE_R else ('j_value', 'j_error')
+        res, pred_err, meas_err = [], [], []
+        loglik = 0.0
+        for standards in groups:
+            for i, test in enumerate(standards):
+                train = standards[:i] + standards[i + 1:]
+                xyz = (test['coordinates_2d'] if regression_type == 'individual'
+                       else test['coordinates_3d'])
+                x, y = xyz[0], xyz[1]
+                z = xyz[2] if len(xyz) > 2 else 0.0
+                preds = self._run_monte_carlo_prediction(
+                    train, x, y, z, regression_type, complex_3d, MONTE_CARLO_ITERATIONS)
+                if len(preds) <= 10:
                     continue
+                r = test[vk] - np.mean(preds)
+                se = np.std(preds, ddof=1)
+                tot = math.hypot(se, test[ek])
+                res.append(r)
+                pred_err.append(se)
+                meas_err.append(test[ek])
+                loglik += -0.5 * math.log(2 * math.pi * tot ** 2) - 0.5 * (r / tot) ** 2
+        if not res:
+            return float('inf'), float('inf'), float('inf')
+        rmse = float(np.sqrt(np.mean(np.square(res))))
+        return (rmse, 2 * n_params - 2 * loglik,
+                self.calculate_uncertainty_realism(res, pred_err, meas_err))
 
-                total_params += 3  # Each disk: 3 parameters (a, b, c)
-
-                for i, test_standard in enumerate(standards):
-                    # Leave-one-out: train on all except test_standard
-                    train_standards = [s for j, s in enumerate(standards) if j != i]
-
-                    coords_2d = np.array([[s['coordinates_2d'][0], s['coordinates_2d'][1]] for s in train_standards])
-                    if mode == MODE_R:
-                        values = np.array([s['r_value'] for s in train_standards])
-                        errors = np.array([s['r_error'] for s in train_standards])
-                    else:
-                        values = np.array([s['j_value'] for s in train_standards])
-                        errors = np.array([s['j_error'] for s in train_standards])
-
-                    mc_predictions = []
-                    rng = np.random.default_rng(MONTE_CARLO_SEED)
-                    for _ in range(MONTE_CARLO_ITERATIONS):
-                        coords_perturbed = perturb_positions(coords_2d, rng)
-                        values_perturbed = rng.normal(values, errors)
-
-                        X = np.column_stack([coords_perturbed[:, 0], coords_perturbed[:, 1], np.ones(len(train_standards))])
-                        try:
-                            with warnings.catch_warnings(), np.errstate(all='ignore'):
-                                warnings.simplefilter('ignore')
-                                coeffs = _wls(X, values_perturbed, errors)
-                            test_x, test_y = test_standard['coordinates_2d']
-                            predicted = coeffs[0] * test_x + coeffs[1] * test_y + coeffs[2]
-                            mc_predictions.append(predicted)
-                        except Exception:
-                            continue
-
-                    if len(mc_predictions) > 10:
-                        predicted_mean = np.mean(mc_predictions)
-                        predicted_error = np.std(mc_predictions)
-                        actual = test_standard['r_value'] if mode == MODE_R else test_standard['j_value']
-
-                        residual = actual - predicted_mean
-                        all_residuals.append(residual)
-                        all_predicted_errors.append(predicted_error)
-
-                        measurement_error = test_standard['r_error'] if mode == MODE_R else test_standard['j_error']
-                        all_measurement_errors.append(measurement_error)
-                        total_error = np.sqrt(predicted_error**2 + measurement_error**2)
-                        log_likelihood += -0.5 * np.log(2 * np.pi * total_error**2) - 0.5 * (residual / total_error)**2
-
-            rmse = np.sqrt(np.mean(np.array(all_residuals)**2))
-            aic = 2 * total_params - 2 * log_likelihood
-
-            chi_squared_stat = self.calculate_uncertainty_realism(all_residuals, all_predicted_errors, all_measurement_errors)
-
-            return rmse, aic, total_params, chi_squared_stat
-
-        except Exception:
-            return float('inf'), float('inf'), 0, float('inf')
+    def cross_validate_individual(self, enabled_disks):
+        """Leave-one-out of the individual-disk planes (disks with at least
+        four monitors).  Returns (RMSE, AIC, number of parameters, reduced χ²)."""
+        groups = [d['standard_data'] for d in enabled_disks if len(d['standard_data']) >= 4]
+        rmse, aic, chi2 = self._leave_one_out(groups, 'individual', False, 3 * len(groups))
+        return rmse, aic, 3 * len(groups), chi2
 
     def cross_validate_3d_regression(self, all_standards, complex_3d=False):
-        """
-        Cross-validate 3D regression using leave-one-out approach.
-
-        Systematically leaves out one standard and predicts it using all
-        remaining standards. Tests both Simple 3D and Complex 3D models
-        using identical Monte Carlo approach as main regression.
-
-        Parameters:
-        -----------
-        all_standards : list
-            All standard measurements from all enabled disks
-        complex_3d : bool
-            Use complex 3D model with interaction terms
-
-        Returns:
-        --------
-        rmse, aic, chi_squared_stat : floats
-            Cross-validation metrics for model comparison
-        """
-        try:
-            all_residuals = []
-            all_predicted_errors = []
-            all_measurement_errors = []
-            log_likelihood = 0
-            n_params = 8 if complex_3d else 4
-
-            if len(all_standards) <= n_params:
-                return float('inf'), float('inf'), float('inf')
-
-            mode = getattr(self, 'regression_mode', MODE_J)
-
-            for i, test_standard in enumerate(all_standards):
-                # Leave-one-out: train on all except test_standard
-                train_standards = [s for j, s in enumerate(all_standards) if j != i]
-
-                coords_3d = np.array([s['coordinates_3d'] for s in train_standards])
-                if mode == MODE_R:
-                    values = np.array([s['r_value'] for s in train_standards])
-                    errors = np.array([s['r_error'] for s in train_standards])
-                else:
-                    values = np.array([s['j_value'] for s in train_standards])
-                    errors = np.array([s['j_error'] for s in train_standards])
-
-                mc_predictions = []
-                rng = np.random.default_rng(MONTE_CARLO_SEED)
-                for _ in range(MONTE_CARLO_ITERATIONS):
-                    coords_perturbed = perturb_positions(coords_3d, rng)
-                    values_perturbed = rng.normal(values, errors)
-
-                    if complex_3d:
-                        x, y, z = coords_perturbed[:, 0], coords_perturbed[:, 1], coords_perturbed[:, 2]
-                        X = np.column_stack([x, y, z, np.ones(len(train_standards)), x*z, y*z, x*y, x*y*z])
-                    else:
-                        X = np.column_stack([coords_perturbed[:, 0], coords_perturbed[:, 1], coords_perturbed[:, 2], np.ones(len(train_standards))])
-
-                    try:
-                        with warnings.catch_warnings(), np.errstate(all='ignore'):
-                            warnings.simplefilter('ignore')
-                            coeffs = _wls(X, values_perturbed, errors)
-
-                        test_x, test_y, test_z = test_standard['coordinates_3d']
-                        if complex_3d:
-                            predicted = (coeffs[0] * test_x + coeffs[1] * test_y + coeffs[2] * test_z + coeffs[3] +
-                                       coeffs[4] * test_x * test_z + coeffs[5] * test_y * test_z +
-                                       coeffs[6] * test_x * test_y + coeffs[7] * test_x * test_y * test_z)
-                        else:
-                            predicted = coeffs[0] * test_x + coeffs[1] * test_y + coeffs[2] * test_z + coeffs[3]
-
-                        mc_predictions.append(predicted)
-                    except Exception:
-                        continue
-
-                if len(mc_predictions) > 10:
-                    predicted_mean = np.mean(mc_predictions)
-                    predicted_error = np.std(mc_predictions)
-                    actual = test_standard['r_value'] if mode == MODE_R else test_standard['j_value']
-
-                    residual = actual - predicted_mean
-                    all_residuals.append(residual)
-                    all_predicted_errors.append(predicted_error)
-
-                    measurement_error = test_standard['r_error'] if mode == MODE_R else test_standard['j_error']
-                    all_measurement_errors.append(measurement_error)
-                    total_error = np.sqrt(predicted_error**2 + measurement_error**2)
-                    log_likelihood += -0.5 * np.log(2 * np.pi * total_error**2) - 0.5 * (residual / total_error)**2
-
-            rmse = np.sqrt(np.mean(np.array(all_residuals)**2))
-            aic = 2 * n_params - 2 * log_likelihood
-
-            chi_squared_stat = self.calculate_uncertainty_realism(all_residuals, all_predicted_errors, all_measurement_errors)
-
-            return rmse, aic, chi_squared_stat
-
-        except Exception:
+        """Leave-one-out of the 3D fit through every monitor (simple or with
+        the interaction terms).  Returns (RMSE, AIC, reduced χ²)."""
+        n_params = 8 if complex_3d else 4
+        if len(all_standards) <= n_params:
             return float('inf'), float('inf'), float('inf')
+        return self._leave_one_out([list(all_standards)], '3d', complex_3d, n_params)
 
     def calculate_uncertainty_realism(self, residuals, predicted_errors, measurement_errors):
         """Reduced χ² of the leave-one-out residuals."""

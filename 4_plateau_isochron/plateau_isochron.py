@@ -1022,6 +1022,7 @@ def _fo_rr(s, cfg):
         return ['', '', '']   # placeholder R_std, not the file's
     if r <= 0 or rStd <= 0:
         return ['', '', '']
+    rStd = from_fcs_r(rStd, cfg)      # the ratio measured on the cfg's monitor
     ratio = r / rStd
     sr = s.get('err_r4039') or 0.0
     rStdErrVal = cfg.get('rStdErrPct', 0.0) or 0.0
@@ -3062,10 +3063,8 @@ class _StackFluxHost(FluxHost):
         return self.win._flux_hole_R(self.win._disk_flux[key], idx)
 
     def apply(self):
-        # Bake every session's matched hole R into its own cfg before regrouping:
-        # the flux groups are keyed on the calibration, so this is what splits
-        # sessions sitting on different holes into separate groups instead of
-        # leaving them all on the first group's R standard.
+        # each session's matched hole R into its own cfg first: the flux
+        # groups are keyed on it, so sessions on different holes separate
         for si in range(len(self.win._sessions)):
             self.win._bake_flux_into_session(si)
         self.win._update_flux_groups()
@@ -3901,10 +3900,7 @@ class PlateauWindow(QMainWindow):
         dv.setContentsMargins(0, 4, 0, 0)
         dv.setSpacing(3)
 
-        # Two columns, not three: the sidebar is a fixed 360 px, so three
-        # side-by-side buttons left ~110 px each and every label was clipped
-        # ("aste+ Add Aliquo", "eset All Selection"). Stack mode swaps in the
-        # longest labels of all, so the row has to hold those.
+        # two columns: three would clip the labels in the 360 px sidebar
         bh = QGridLayout()
         bh.setHorizontalSpacing(4)
         bh.setVerticalSpacing(3)
@@ -4798,7 +4794,7 @@ class PlateauWindow(QMainWindow):
             old_lam     = self.cfg.get('lambdaYr',    LAMBDA_DEFAULT)
             old_fc      = self.cfg.get('stdAgeMa',    STD_AGE_DEFAULT)
 
-        # "Revert to original" is available whenever we have a saved snapshot.
+        # "Revert to original" needs a saved snapshot
         can_revert = (self._stack_mode
                       and any('orig_raw_steps' in s for s in self._sessions)
                       ) or (not self._stack_mode
@@ -4872,10 +4868,8 @@ class PlateauWindow(QMainWindow):
                 _put(c)
                 c.update(mode_upd)
 
-            # Update each flux group's flux_cfg and its panel widgets.
-            # Updating the panel text fires textChanged → _on_flux_group_cfg,
-            # which writes back to flux_cfg and triggers _stack_recompute for
-            # ratio modes, so we block signals and do one explicit recompute.
+            # each group's flux_cfg and panel, with signals blocked (the panel's
+            # textChanged would recompute once per field) and one recompute
             for gi, group in enumerate(self._flux_groups):
                 _put(group['flux_cfg'])
                 group['flux_cfg'].update(mode_upd)
@@ -5755,9 +5749,7 @@ class PlateauWindow(QMainWindow):
         # Keep active carousel slot's cfg in sync
         if 0 <= self._carousel_idx < len(self._carousel):
             self._carousel[self._carousel_idx]['cfg'] = self.cfg.copy()
-        # Decimal places are a display setting, not a per-aliquot property: push
-        # it to every carousel slot and stack session so the whole window reads
-        # at one precision instead of changing as you page through the carousel.
+        # decimal places are a display setting: the same for every aliquot
         _dec = self.cfg.get('ageDec', 2)
         for _slot in self._carousel:
             if isinstance(_slot.get('cfg'), dict):
@@ -8431,11 +8423,8 @@ class PlateauWindow(QMainWindow):
                     round(cfg.get('stdAgeErrMa', STD_AGE_ERR), 7),
                     round(cfg.get('lambdaYr', LAMBDA_DEFAULT), 17),
                     round(cfg.get('lambdaErrYr', LAMBDA_ERR), 20))
-        # 'imported' mode: sessions are grouped by their numerical R_std value
-        # (or J value if R_std is absent). This ensures sessions with different
-        # flux calibrations are correctly identified as separate flux groups,
-        # even when the mode is 'imported'. Without this, every imported session
-        # would hash to the same key ('imported',) regardless of J value.
+        # imported: grouped by R_std, else by J, so sessions on different
+        # fluxes are separate groups
         r_std = round(cfg.get('rStd', 0.0), 6)
         j_val = round(cfg.get('jVal', 0.0), 8)
         if r_std > 0:
@@ -9257,11 +9246,9 @@ class PlateauWindow(QMainWindow):
         else:
             eff_cfg = dict(self._global_cfg)
             eff_cfg.update(self._extract_flux_cfg(sess.get('cfg', {})))
-        # When this session is on a loaded hole, the hole's R is already overlaid
-        # by _eff_cfg_for. The ages can only follow it
-        # if the session carries raw ⁴⁰Ar/³⁹Ar ratios to re-age from. If it does
-        # not (e.g. an age-only summary export), flag it so the user is warned
-        # rather than left looking at an unchanged age.
+        # on a loaded hole the ages follow its R (_eff_cfg_for) only when the
+        # session has ⁴⁰Ar/³⁹Ar ratios; without them (an age-only export) the
+        # session is flagged for a warning
         if self._flux_overlay(sess, None, si) is not None:
             has_ratio = any(s.get('r4039', 0.0) > 0 for s in sess.get('raw_steps', []))
             if not has_ratio:
@@ -9367,50 +9354,24 @@ class PlateauWindow(QMainWindow):
 
     # ── Combined plateau ──────────────────────────────────────────────────────
     def _combined_plateau(self):
-        """
-        Combine the plateaus of the stack's sessions into one age.
+        """Combine the plateaus of the stack's aliquots into one age.
 
-        n = aliquots, and GLS + ML: each plateau is collapsed to its age with
-        its three tiers, and the ages are combined by arar_math.combine (the
-        weighted mean with analytical weights and √MSWD, or GLS + ML), with the
-        J correlation between aliquots from the shared ρ rule.
+        n = aliquots, and GLS + ML: each plateau is collapsed to its age and
+        three tiers and combined by arar_math.combine, with the J correlation
+        between aliquots from j_correlation.
 
-        n = steps: ratio-space weighted mean (Koppers 2002, Eq. 9 + Section 3.4)
-        --------------------------------------------------------------------
-        When combining plateau ages from multiple experiments with different J
-        values, ArArCALC does not take a weighted mean of individual step ages.
-        Instead (Koppers 2002, p. 615):
+        n = steps: the ratio-space weighted mean of Koppers (2002, p. 615),
 
-          1. Normalize all steps to one common J value (J1: the first session's J):
-               F_norm = r4039_i * (Ji / J1)
-             Error propagation (Koppers Eqs. 1-2):
-               s2_Fnorm = (Ji/J1)^2 * [s2_r + r^2 * (s2_J1/J1^2 + s2_Ji/Ji^2)]
-             (here σ(F_norm) keeps the ratio error only; the J errors are
-             carried in step 4, see below)
+            F'ᵢ = Fᵢ · Jᵢ/J₁                        every step on one J
+            F̄ = Σ Eᵢ F'ᵢ / Σ Eᵢ,  Eᵢ = 1/σ²(F'ᵢ)     eq. 9
+            t = ln(1 + J₁ F̄)/λ                      eq. 17
 
-          2. Weighted mean of all normalized ratios (Eq. 9):
-               F_bar = sum(Ei*Fi) / sum(Ei)    with Ei = 1/s2_Fnorm
-               SEM   = sqrt(1 / sum(Ei))
-
-          3. Convert mean ratio to age (Eq. 17):
-               t = ln(1 + J1 * F_bar) / lambda
-
-          4. Propagate the J uncertainty (Eq. 18):
-               s2_T = (J1/(C*lam))^2 * s2_F + (F_bar/(C*lam))^2 * s2_J1
-                     + (ln(C)/lam^2)^2 * s2_lam
-             where C = 1 + J1*F_bar
-
-        Eq. 18 carries J1's error alone, which is exact when every step shares
-        one J.  For aliquots on different J's this tool instead carries each
-        aliquot's own J error, once per aliquot (all its steps share it),
-        weighted by the aliquot's share of F_bar and correlated between
-        aliquots by the same hole / disk ρ as the n = aliquots path.  That
-        reduces to Eq. 18 for a single J and does not depend on the choice
-        of J1.
-
-        Fallback (no raw ratio data):
-        If r4039 is not available, falls back to age-space weighted mean with
-        disk-group-aware J propagation.
+        σ(F'ᵢ) is the ratio error alone.  Eq. 18 carries the error of J₁ only;
+        here each aliquot's own σJ is carried once, weighted by its share of F̄
+        and correlated between aliquots by j_correlation, which is eq. 18 for
+        one J and does not depend on the choice of J₁.  A typed trapped
+        ⁴⁰Ar/³⁶Ar shared by several aliquots is carried once in the same way.
+        Without ratios the step ages are averaged, with the same J terms.
         """
         by_si = {}
         for si, sess in enumerate(self._sessions):
@@ -9425,16 +9386,10 @@ class PlateauWindow(QMainWindow):
         si_list = sorted(by_si.keys())
 
         # ── n = ALIQUOTS: GLS + ML, or WM + √MSWD ─────────────────────────────
-        # Collapse each plateau to its age + 1σ tiers (ana/int/ext) and combine
-        # the aliquot ages with the shared engine (arar_math.combine), the same
-        # engine and inputs as the Age distribution tool's pool(), so loading
-        # these aliquots there gives the same age.  The J error is shared through
-        # the hole / disk correlation ρ (p_corr), the calibration systematic one
-        # component at a time within a calibration.
-        # The per-aliquot analytical tier is already errMode-scaled: within-
-        # plateau scatter (MSWD > 1 is common: grain heterogeneity, recoil) stays
-        # with its aliquot, so the GLS ω or the √MSWD here only answer for the
-        # scatter between aliquots.
+        # The same engine and inputs as pool() in Age distribution, so these
+        # aliquots give the same age there.  Each analytical tier is already
+        # scaled for its own plateau's scatter, so the GLS ω or √MSWD here
+        # answer only for the scatter between aliquots.
         if self._stack_method == METHOD_GLS or self._wm_n_basis == 'aliquots':
             ages, s_ana, s_int, s_ext, used = [], [], [], [], []
             # A trapped ratio typed for several aliquots moves all of them at
@@ -9539,12 +9494,14 @@ class PlateauWindow(QMainWindow):
             F_list  = []   # normalized ratios
             sF_list = []   # 1σ on normalized ratios (analytical)
             F_si    = []   # aliquot (session) of each normalized ratio
+            F_steps = []   # the step of each
 
             for si in si_list:
                 _eff_si, Ji, _rel_si = sess_J[si]
                 steps = by_si[si]
                 for s in steps:
                     F_si.append(si)
+                    F_steps.append(s)
                     r_val  = float(s['r4039'])
                     sr     = float(s['err_r4039'])   # already 1σ
 
@@ -9614,37 +9571,25 @@ class PlateauWindow(QMainWindow):
             # / (λC)², δ_i = σ_Ji/J_i.  With every aliquot on one J this is
             # exactly Eq. 18's (∂T/∂J1·σ_J1)², the Koppers (2002) value, and
             # unlike σ_J1 alone it does not depend on which aliquot is J1.
-            wF    = (E / np.sum(E)) * F_arr
-            F_si  = np.asarray(F_si)
-            gJ    = np.array([J1 * float(np.sum(wF[F_si == si])) * sess_J[si][2]
+            E_hat = E / np.sum(E)
+            gJ    = np.array([J1 * float(np.sum((E_hat * F_arr)[F_si == si])) * sess_J[si][2]
                               for si in si_list])
-            rho_J = self._build_stack_pcorr(si_list)
             var_J_yr = float(gJ @ rho_J @ gJ) / (C * lam)**2
 
-            # Internal 1σ: scaled ratio SEM ⊕ the J term (both 1σ).  The
-            # analytical error is the first term of Eq. 18 and is the one
-            # multiplied by √MSWD, so the scaled SEM (sF_scaled) enters the
-            # internal and external tiers; the J (and λ) terms are not
-            # MSWD-scaled.  The unscaled sF_bar here could give internal <
-            # analytical.
-            # Trapped ⁴⁰Ar/³⁶Ar: T moves every step of the aliquot(s) on it at
-            # once, like their J, so it is carried once per ratio:
-            # ∂F̄/∂T = Σ_{k on T} Êₖ·(∂R/∂T)ₖ·Jᵢ/J₁, added in quadrature; the
-            # step weights stay those of the analytical errors.
+            # Trapped ⁴⁰Ar/³⁶Ar other than air: T moves every step of the
+            # aliquots on it at once, like their J, so it enters once per ratio,
+            # ∂F̄/∂T = Σ Êₖ·(∂R/∂T)ₖ·Jᵢ/J₁ over their steps.
             gT = {}
-            for si in si_list:
+            for k, (s, si) in enumerate(zip(F_steps, F_si)):
                 tr = self._sessions[si].get('trapped') or {}
-                if not tr.get('T') or not tr.get('sT'):
-                    continue
-                norm = sess_J[si][1] / J1 if J1 > 0 else 1.0
-                d = sum(Ek * s.get('dRdT', 0.0) * norm
-                        for Ek, s, ks in zip(E / np.sum(E), [x for k in si_list for x in by_si[k]],
-                                             F_si) if ks == si)
-                key = tr.get('key')
-                gT[key] = (gT.get(key, (0.0, tr['sT']))[0] + d, tr['sT'])
+                if tr.get('T') and tr.get('sT') and 'dRdT' in s:
+                    d0 = gT.get(tr['key'], (0.0, 0.0))[0]
+                    gT[tr['key']] = (d0 + E_hat[k] * s['dRdT'] * sess_J[si][1] / J1, tr['sT'])
             var_T_yr = sum((g * sT) ** 2 for g, sT in gT.values()) * dT_dF ** 2
             sT_ana_ma = math.sqrt((dT_dF * sF_scaled) ** 2 + var_T_yr) / 1e6
 
+            # Internal 1σ: the scaled ratio SEM ⊕ the J term.  Only the
+            # analytical term is multiplied by √MSWD.
             sT_int_ma = math.sqrt((dT_dF * sF_scaled)**2 + var_J_yr + var_T_yr) / 1e6
 
             # External 1σ: internal ⊕ the calibration systematic

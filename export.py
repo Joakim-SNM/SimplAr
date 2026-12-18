@@ -1369,10 +1369,8 @@ def _merge(spec, panels, options):
             and 'names_from_window' in stored):
         out['options']['names_from'] = ('window' if stored['names_from_window']
                                         else 'typed')
-    # per-sample fields go back to the sample they were saved for, not to
-    # whichever sample now has the same position
-    # (keyed by field and sample: a sample's panel and its typed name share
-    # the sample, so by sample alone one overwrote the other)
+    # per-sample fields go back to the sample they were saved for, keyed by
+    # field and sample (a sample's panel and its typed name share the sample)
     idents = (spec or {}).get('idents') or {}
     if idents:
         field = lambda k: re.sub(r'_\d+$', '', k)
@@ -2919,7 +2917,7 @@ class FigureExportDialog(QDialog):
         if tr:
             img = _on_checkerboard(img)
         pm = QPixmap.fromImage(img)
-        # the tight bounding box can come out larger than the space we have;
+        # the tight bounding box can come out larger than the space available;
         # scale it down so the whole page is always visible
         if pm.width() > box.width() or pm.height() > box.height():
             pm = pm.scaled(box.width(), box.height(),

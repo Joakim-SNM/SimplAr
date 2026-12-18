@@ -40,9 +40,9 @@ from PyQt5.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QComboBox, QCheckBox, QTextEdit, QFrame,
     QScrollArea, QMessageBox, QSizePolicy, QSpinBox,
     QListWidget, QListWidgetItem,
-    QDialog, QStackedWidget, QColorDialog,
+    QDialog, QStackedWidget,
 )
-from PyQt5.QtCore import Qt  # noqa: F401
+from PyQt5.QtCore import Qt
 
 import matplotlib
 matplotlib.use('Qt5Agg')
@@ -1301,7 +1301,7 @@ class SamplePanel(QFrame):
         """Relabel and repopulate the value fields to match the J mode."""
         mode = _JMODE_INTERNAL.get(self.jmode.currentText(), self.jmode.currentText())
         cfg = self.s.j_cfg
-        # block signals while we repopulate text
+        # no signals while the text is refilled
         for w in (self.jval, self.jpct):
             w.blockSignals(True)
         if mode == 'ratio_J':
@@ -1672,7 +1672,7 @@ class SamplePanel(QFrame):
 
     def sync_data_box(self):
         """Mirror the model into the data box and remember the text, so a
-        focus-out never misfires _apply_paste on text we set ourselves.
+        focus-out does not run _apply_paste on text set here.
         Uncertainties are written at this sample's σ-in, the level
         _apply_paste reads them back at, so editing one line leaves the
         others unchanged."""

@@ -91,12 +91,14 @@ The launcher shows the data folder and can open it or point the tools at another
 
 ## Tests
 
-The tests compare the tools with published values and with the equations coded a
+The tests compare the tools with published values (standard ages, decay constants
+and the FCs ages they give in the original papers) and with the equations coded a
 second time, independently of the tools. They also check that the tools agree with
-each other and read back what they save. They use made-up data. On GitHub they run on
-Windows, macOS and Linux for every change (the badge at the top). To run them on your
-own computer, from the SimplAr folder (after SimplAr has started once, so its packages
-are installed):
+each other and read back what they save. The measurements they run on (crystals,
+heating steps, monitors) are made up from fixed random seeds, so they can be shared.
+On GitHub they run on Windows, macOS and Linux for every change (the badge at the top).
+To run them on your own computer, from the SimplAr folder (after SimplAr has started
+once, so its packages are installed):
 
     python tests/run_all.py
 

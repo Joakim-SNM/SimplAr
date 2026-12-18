@@ -53,16 +53,13 @@ def t_crit(dof):
 # --------------------------------------------------------------------------
 # Physical constants and calibration presets.
 #
-# The values live in the standards library (standards.py, with the published
-# values in standards_default.json and the user's edits in the configuration
-# folder).  The tables below are built from it once, at import, in the shapes
-# the tools have always used.  All errors are 1σ.
+# Built once, at import, from the standards library (standards.py: the
+# published values in standards_default.json, the user's edits in the
+# configuration folder).  All errors are 1σ.
 #
-# external_flag on the FC presets: True means the calibration itself fixes how
-# lambda enters (an orbital anchor, or a joint fit with lambda), so sigma_lambda
-# is not added in full.  How it does enter is decided in
-# systematic_components: on the anchored chain for the astronomical
-# calibrations, with the joint covariance for a joint calibration.
+# external_flag on the FC presets: the calibration fixes how λ enters (an
+# orbital anchor, or a joint fit with λ), so σλ is not added in full;
+# systematic_components decides how it does enter.
 # --------------------------------------------------------------------------
 
 import standards as _stdlib
@@ -114,11 +111,9 @@ STANDARD_IDS = [s['id'] for s in STANDARDS['standards']]
 # --------------------------------------------------------------------------
 # Program-wide default calibration.
 #
-# Every tool opens on the calibration marked as the default in the standards
-# library (the first one when none is marked).  The four scalar defaults below
-# are read out of the preset tables rather than typed again, so the monitor
-# age, its error and the decay constant can never drift apart from the named
-# calibration; the paired lambda follows from FC_PAIRED_LAMBDA.
+# The calibration marked as the default in the standards library (else the
+# first), read from the preset tables so the age, its error and λ stay those
+# of the named calibration.
 # --------------------------------------------------------------------------
 
 DEFAULT_FC_NAME     = next((c['name'] for c in _fcs_cals(STANDARDS) if c.get('default')),
@@ -133,9 +128,8 @@ DEFAULT_LAMBDA_INDEX = next(i for i, r in enumerate(LAMBDA_PRESETS)
 _, STD_AGE_DEFAULT, STD_AGE_ERR, DEFAULT_FC_EXTERNAL = FC_PRESETS[DEFAULT_FC_INDEX]
 _, LAMBDA_DEFAULT, LAMBDA_ERR = LAMBDA_PRESETS[DEFAULT_LAMBDA_INDEX]
 
-# 'external' when the monitor age was astronomically anchored: its quoted error
-# already carries the lambda contribution, so sigma_lambda must not be added on
-# top.  Used as the default stdAgeErrType wherever a fresh cfg is built.
+# 'external' when the monitor age carries the λ contribution in its error
+# (σλ is then not added on top); the default stdAgeErrType of a new cfg.
 DEFAULT_STD_AGE_ERR_TYPE = 'external' if DEFAULT_FC_EXTERNAL else 'internal'
 
 
@@ -229,47 +223,26 @@ ASTRONOMICAL_FC_NAMES = {c['name'] for c in _fcs_cals(STANDARDS)
                          if c.get('basis') == 'astronomical' and c.get('anchor')}
 
 
-# The orbital anchor each astronomically calibrated FC age was back-solved from,
-# via Renne et al. (1994) eq. 3.  Fields: (t_astro Ma, 1s Ma, R_FCs/astro, 1s R).
+# The orbital anchor each astronomically calibrated FC age was back-solved from
+# (Renne et al. 1994 eq. 3): (t_A Ma, 1σ Ma, R_FCs/A, 1σ R).
 #
-# Why an anchor: t_FCs is not an independent input: it is the output of an
-# equation containing lambda, so sigma_lambda and sigma(t_FCs) are correlated and
-# Renne et al. (1998) eq. 6 is not valid on (t_FCs, lambda) -- they say so on
-# p. 120.  Anchoring on t_astro instead makes every input independently measured
-# (two ratios and a cycle count), which is the n=2 chain eq. 5/6 were written for.
+# t_FCs is itself the output of an equation containing λ, so σλ and σ(t_FCs)
+# are correlated and Renne et al. (1998) eq. 6 is not valid on (t_FCs, λ)
+# (their p. 120).  On t_A every input is measured independently (two ratios
+# and a cycle count), the n = 2 chain eq. 5/6 were written for.
 #
-# Only calibrations whose anchor is published verbatim belong here.  Kuiper's
-# values are from the SOM section "Age and error equations for astronomically
-# calibrated standard"; with them, external_error reproduces the paper's own
-# 0.023 / 0.044 / 0.087 Ma at sigma_t_astro = 5 / 10 / 20 kyr (see tests).
-# Tuffs and sigmas differ between calibrations and are easy to
-# conflate.  Kuiper (2008) is anchored on the Messadit/Melilla tephras, Morocco;
-# Rivera (2011) and Phillips (2022) on the A1 tephra of the Faneromeni section,
-# Crete.  Kuiper's SOM inputs are 1s (its 6.500 Ma is a composite reference for
-# the Melilla suite, not a single tuff); Phillips and Rivera publish at 2s.
-# Everything below is stored at 1s, per this module's convention.
+# Kuiper et al. (2008): Messadit/Melilla composite 6.500 ± 0.005 Ma,
+#   R 4.3664 ± 0.0009 (SOM, 1σ).
+# Rivera et al. (2011): A1 tephra, Faneromeni, 6.943 ± 0.0025, R 4.0813 ± 0.0013.
+# Phillips et al. (2022): A1, 6.943 ± 0.0025, R 4.0819 ± 0.0007.
+# (Rivera and Phillips publish at 2σ; all are stored at 1σ in the library.)
 #
-# Each entry reproduces its own paper's published FCs age and both uncertainty
-# tiers -- see tests/test_calibration.py.
-# R_FCs/astro is stored as the value consistent with each paper's published FCs
-# age, not the value they print. The two differ in the 5th significant figure
-# (Phillips print 4.0819, which implies 28.176473 Ma against their published
-# 28.176) from rounding, and for Kuiper in the 4th (4.3664 on 6.500 Ma implies
-# 28.2135 Ma against the published 28.201). Using the printed R would shift every age by
-# ~0.9 kyr at 55 Ma and put the age on a different FCs age from the one the
-# preset advertises. The relative sigma on R -- the only thing the external
-# uses it for -- changes by 0.002%, i.e. not at all.
-#
-# The consistent R is computed below from each preset's FCs age at the Min et al.
-# (2000) lambda the three calibrations were derived with, so each anchor returns
-# its preset FCs age to machine precision. The value each paper prints is kept
-# alongside for reference.
-# The anchors are read from the library (standards_default.json); the values
-# there are the printed ones at 1s:
-#   Kuiper et al. (2008):   Melilla composite 6.500 +- 0.005, R 4.3664 +- 0.0009
-#   Rivera et al. (2011):   A1 6.943 +- 0.0025, R 4.0813 +- 0.0013
-#   Phillips et al. (2022): A1 6.943 +- 0.0025, R 4.0819 +- 0.0007
-# (t_anchor Ma, 1s Ma, R printed, 1s R)
+# R is used as the value consistent with each preset's FCs age at the paper's
+# Min et al. (2000) λ (_consistent_anchor_R), not the printed one: the printed
+# values are rounded (Phillips' 4.0819 gives 28.176473 Ma for 28.176; Kuiper's
+# 4.3664 gives 28.2135 for 28.201), which would move ages by ~0.9 kyr at 55 Ma.
+# σR/R changes by 0.002%.  tests/test_calibration.py checks that each anchor
+# returns its paper's FCs age and external uncertainty.
 _FC_ANCHOR_INPUTS = {
     c['name']: (float(c['anchor']['age']), float(c['anchor'].get('age_1s') or 0.0),
                 float(c['anchor']['R_fcs_anchor']), float(c['anchor'].get('R_1s') or 0.0))
@@ -317,13 +290,10 @@ def calibration_class(fc_name):
 #
 #     t = (1/λ) ln[1 + R_u/FCs · R_FCs/A · (e^{λ t_A} − 1)]
 #
-# with every input measured independently: the unknown and monitor ratios from
-# the user's own irradiation, R_FCs/A from the calibration paper, and t_A, the
-# orbital age of the anchor tephra.  The Fish Canyon age never enters as an
-# input, so its λ dependence cannot correlate with the λ term (Renne et al.
-# 1998, p. 120).  Everything in this module that needs "e^{λ t_FCs} − 1" gets it
-# from fc_ingrowth(), and every external uncertainty from
-# systematic_components(), so the tools cannot drift apart.
+# the unknown and monitor ratios from the user's irradiation, R_FCs/A from the
+# calibration paper and t_A the orbital age of the anchor tephra.  "e^{λ t_FCs}
+# − 1" comes from fc_ingrowth() and every external uncertainty from
+# systematic_components().
 # --------------------------------------------------------------------------
 
 def anchor_for(t_fc_ma, sigma_fc_ma=None):
@@ -365,20 +335,20 @@ def fc_ingrowth(t_fc_ma, lam, sigma_fc_ma=None):
     (2000) λ the calibration was derived with, and the correct value at any
     other λ, where the FCs age is not an independent constant.
     """
-    anc = anchor_for(t_fc_ma, sigma_fc_ma)
-    if anc is not None:
-        return anc[2] * math.expm1(lam * anc[0] * 1e6)
-    return math.expm1(lam * float(t_fc_ma) * 1e6)
+    return _ingrowth(anchor_for(t_fc_ma, sigma_fc_ma), t_fc_ma, lam)
 
 
 def cfg_ingrowth(cfg, lam=None):
     """fc_ingrowth for a flux config."""
     if lam is None:
         lam = cfg.get('lambdaYr', LAMBDA_DEFAULT)
-    anc = cfg_anchor(cfg)
-    if anc is not None:
-        return anc[2] * math.expm1(lam * anc[0] * 1e6)
-    return math.expm1(lam * cfg.get('stdAgeMa', STD_AGE_DEFAULT) * 1e6)
+    return _ingrowth(cfg_anchor(cfg), cfg.get('stdAgeMa', STD_AGE_DEFAULT), lam)
+
+
+def _ingrowth(anchor, t_fc_ma, lam):
+    if anchor is not None:
+        return anchor[2] * math.expm1(lam * anchor[0] * 1e6)
+    return math.expm1(lam * float(t_fc_ma) * 1e6)
 
 
 def effective_fc_age(cfg):
@@ -1357,12 +1327,6 @@ def cfg_joint_name(cfg):
     return None
 
 
-def cfg_is_carter(cfg):
-    """True if the cfg has the FC age of a joint calibration with a covariance
-    (the Carter et al. 2025 preset, or one added in the standards library)."""
-    return cfg_joint_name(cfg) is not None
-
-
 def cfg_covariance(cfg):
     """cov(λ, t_std) for the calibration: the joint value when the cfg also
     uses the λ it was calibrated with, else 0."""
@@ -1684,8 +1648,9 @@ def min_full_external(age_ma, sigma_int_ma=0.0, sigma_std_ma=0.0,
 #
 # Intercalibrated external (default).  The standard age is fixed independently
 #   of lambda (astronomical tuning) or jointly with it (Carter), so the
-#   external is dominated by the standard age.  The two cases differ only in cov(lambda, t_std): 0 for an
-#   astronomical age, the calibration's own value for a joint fit.
+#   external is dominated by the standard age.  The two cases differ only in
+#   cov(lambda, t_std): 0 for an astronomical age, the calibration's own value
+#   for a joint fit.
 #
 # Full external, Min et al. (2000) (opt-in).  Propagates the measured
 #   40K decay scheme (lambda_e, lambda_b) in full.  It treats the
@@ -1703,7 +1668,7 @@ def calibration_box(cfg):
     cls = cfg.get('calibClass')
     if cls is None:
         cls = ('astronomical' if cfg_is_astronomical(cfg)
-               else 'joint' if cfg_is_carter(cfg) else 'other')
+               else 'joint' if cfg_joint_name(cfg) else 'other')
     if 'stdCov' in cfg:
         return cls, float(cfg['stdCov'] or 0.0)
     return cls, cfg_covariance(cfg)
@@ -1917,7 +1882,10 @@ def york_regression(x, sx, y, sy, ri=None):
     y_bar = (W * y).sum() / Ws
     a = y_bar - b * x_bar
 
-    # adjusted x values (York 1969 eq. 13) for the uncertainties
+    # adjusted x values (York et al. 2004 eq. 13) for the uncertainties
+    U = x - x_bar
+    V = y - y_bar
+    beta = W * (U / wy + b * V / wx - (b * U + V) * ri / alpha)
     x_adj = x_bar + beta
     x_bar_adj = (W * x_adj).sum() / Ws
     Sxx_adj = (W * (x_adj - x_bar_adj)**2).sum()
@@ -2854,10 +2822,7 @@ def edited_standards_note():
 
 
 # ===========================================================================
-# MIXTURE MODELS (Mixture view of the Age distribution tool)
-#
-# Mixture models for single-crystal ⁴⁰Ar/³⁹Ar ages: the maths and the drawing
-# behind the Mixture view of the Age distribution tool.
+# MIXTURE MODELS (the Mixture view of the Age distribution tool)
 #
 # Discrete (finite) mixture: the analyses are taken to come from k age
 # components; each component's age and the proportion of analyses in it are
@@ -3234,10 +3199,8 @@ def mixture_xlim(t, s, fit, ds=2):
 # ---------------------------------------------------------------------------
 # drawing
 # ---------------------------------------------------------------------------
-# Okabe & Ito's colour-blind-safe colours in the order of the old palette
-# (blue, red, green, purple, orange, cyan): in that palette the red and green
-# of components 2 and 3 were the same colour to a deuteranope.  Beyond six,
-# the old palette's brown, pink, grey and olive.
+# Okabe & Ito's colour-blind-safe colours (blue, red, green, purple, orange,
+# cyan), then brown, pink, grey and olive.
 MIXTURE_COLORS = ['#0072B2', '#D55E00', '#009E73', '#CC79A7', '#E69F00',
                   '#56B4E9', '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22']
 # a gap under the lowest rank, so it and the curves at zero keep off the frame

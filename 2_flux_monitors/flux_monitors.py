@@ -21,6 +21,7 @@ import sys
 import textwrap
 from collections import OrderedDict, Counter
 
+import numpy as np
 import pandas as pd
 from scipy.stats import chi2 as chi2_dist
 from PyQt5.QtWidgets import (
@@ -44,7 +45,7 @@ from arar_math import (
     FC_PRESETS, FC_PAIRED_LAMBDA, LAMBDA_PRESETS, fc_ingrowth, file_err_div,
     mswd_critical, DEFAULT_FC_NAME, STD_AGE_DEFAULT, STD_AGE_ERR,
     LAMBDA_DEFAULT, LAMBDA_ERR, force_light, no_wheel_on_dropdowns, mono_font, monitor_keys,
-    calibration_notes, edited_standards_note, ml_overdispersion,
+    calibration_notes, edited_standards_note, ml_overdispersion, weighted_mean,
 )
 from standards import MonitorCombo, monitor_text, route_line
 from calibration_dialog import CalibrationDialog
@@ -2354,20 +2355,12 @@ class FluxMonitorsWindow(QMainWindow):
         n = len(vals)
         if n == 0:
             return None
-        w = [1.0 / s ** 2 for s in sigs]
-        W = sum(w)
-        m = sum(wi * v for wi, v in zip(w, vals)) / W
-        se = math.sqrt(1.0 / W)
-        if n > 1:
-            mswd = sum(wi * (v - m) ** 2 for wi, v in zip(w, vals)) / (n - 1)
-            p = self.mswd_p_value(mswd, n)
-        else:
-            mswd = p = nan
-        wc = mswd_critical(n)
-        over = n > 1 and _finite(mswd) and mswd > wc
-        se_od = se * math.sqrt(mswd) if over else se
-        out = dict(n=n, mean=m, se=se, se_od=se_od, mswd=mswd, p=p, wc_limit=wc,
-                   overdispersed=over, reml_mean=nan, reml_se=nan, tau=nan)
+        r = weighted_mean(vals, sigs)
+        m, se, over = r['mean'], r['sem'], r['overdispersed']
+        mswd, p = (r['mswd'], r['prob']) if n > 1 else (nan, nan)
+        out = dict(n=n, mean=m, se=se, se_od=r['sem_scaled'], mswd=mswd, p=p,
+                   wc_limit=mswd_critical(n), overdispersed=over,
+                   reml_mean=nan, reml_se=nan, tau=nan)
         use_reml = self.use_reml_var.get() if reml is None else reml
         if use_reml and n >= 2:
             r = self.reml_random_effects([{'v': v, 'e': s} for v, s in zip(vals, sigs)], 'v', 'e')
@@ -2376,7 +2369,7 @@ class FluxMonitorsWindow(QMainWindow):
         if use_reml and _finite(out['reml_mean']):
             out.update(best_mean=out['reml_mean'], best_se=out['reml_se'], method='REML')
         else:
-            out.update(best_mean=m, best_se=se_od,
+            out.update(best_mean=m, best_se=out['se_od'],
                        method='WM + √MSWD (W&C)' if over else 'WM')
         return out
 
@@ -2581,14 +2574,9 @@ class FluxMonitorsWindow(QMainWindow):
         if len(data) < 3:
             return {'final_data': data, 'removed_items': []}
 
-        values = [item[value_key] for item in data]
-        med    = sorted(values)[len(values) // 2] if len(values) % 2 else (
-                 sorted(values)[len(values)//2 - 1] + sorted(values)[len(values)//2]) / 2.0
-        abs_devs = [abs(v - med) for v in values]
-        mad_sorted = sorted(abs_devs)
-        n = len(mad_sorted)
-        mad = mad_sorted[n//2] if n % 2 else (mad_sorted[n//2-1] + mad_sorted[n//2]) / 2.0
-        nmad = 1.4826 * mad
+        values = np.array([float(item[value_key]) for item in data])
+        med = float(np.median(values))
+        nmad = 1.4826 * float(np.median(np.abs(values - med)))
 
         if nmad == 0:
             return {'final_data': data, 'removed_items': []}
@@ -2924,20 +2912,6 @@ class FluxMonitorsWindow(QMainWindow):
             self.log(f"Error filter disabled: {len(filtered_data)} points"
                      + (f"  (+{len(protected)} force-included)" if protected else ""))
 
-        def calculate_weighted_mean_mswd(data):
-            if len(data) == 0:
-                return {'weighted_mean': float('nan'), 'standard_error': float('nan'), 'mswd': float('nan'), 'n': 0}
-
-            weights = [1 / (item[uncertainty_key] ** 2) for item in data]
-            total_weight = sum(weights)
-            weighted_mean = sum(item[value_key] * weights[i] for i, item in enumerate(data)) / total_weight
-
-            squared_deviations = [(item[value_key] - weighted_mean) ** 2 * weights[i] for i, item in enumerate(data)]
-            mswd = 0 if len(data) <= 1 else sum(squared_deviations) / (len(data) - 1)
-            standard_error = math.sqrt(1 / total_weight)
-
-            return {'weighted_mean': weighted_mean, 'standard_error': standard_error, 'mswd': mswd, 'n': len(data)}
-
         current_data = filtered_data.copy()
         all_removed_items = []
 
@@ -2959,7 +2933,14 @@ class FluxMonitorsWindow(QMainWindow):
         # Force-included points rejoin the kept set, whatever the algorithms decided.
         current_data = protected + current_data
 
-        final_results = calculate_weighted_mean_mswd(current_data)
+        st = self._wm_stats([float(it[value_key]) for it in current_data],
+                            [float(it[uncertainty_key]) for it in current_data], reml=False)
+        if st is None:
+            final_results = {'weighted_mean': float('nan'), 'standard_error': float('nan'),
+                             'mswd': float('nan'), 'n': 0}
+        else:
+            final_results = {'weighted_mean': st['mean'], 'standard_error': st['se'],
+                             'mswd': st['mswd'] if st['n'] > 1 else 0.0, 'n': st['n']}
 
         if math.isnan(final_results['weighted_mean']) or final_results['weighted_mean'] == 0:
             final_percent_error_2sigma = float('nan')
@@ -3128,11 +3109,8 @@ class FluxMonitorsWindow(QMainWindow):
                  f"{'discordance test 5 % Bonferroni' if test else 'no discordance test'}):")
 
         def wm(vals, sigs):
-            w = [1.0 / s ** 2 for s in sigs]
-            W = sum(w)
-            m = sum(wi * v for wi, v in zip(w, vals)) / W
-            chi2 = sum(wi * (v - m) ** 2 for wi, v in zip(w, vals))
-            return m, W, chi2
+            r = weighted_mean(vals, sigs)
+            return r['mean'], 1.0 / r['sem'] ** 2, r['chi2']
 
         note = ""          # one line for the plot title / export
         while True:
@@ -3196,27 +3174,15 @@ class FluxMonitorsWindow(QMainWindow):
     # ---------------------------------------------------------------------
 
     def reml_random_effects(self, data, value_key, uncertainty_key):
-        """
-        REML (restricted maximum likelihood) random-effects model.
+        """REML random-effects mean: yᵢ ~ N(μ, σᵢ² + τ²), τ² maximising
 
-        y_i ~ N(μ, σ_i² + τ²).  τ² maximises the restricted log-likelihood
+            ℓ_R(τ²) = −½ [Σ log(σᵢ² + τ²) + log W + Σ wᵢ (yᵢ − μ̂)²]
 
-            ℓ_R(τ²) = −½ [ Σ log(σ_i² + τ²) + log W + Σ w_i (y_i − μ̂)² ]
-
-        with w_i = 1/(σ_i² + τ²), W = Σ w_i, μ̂ = Σ w_i y_i / W.  The log W
-        term is what distinguishes REML from ML: it accounts for μ being
-        estimated from the same data, so τ² is not biased low for small n
-        (n < 20 is typical for Fish Canyon disk positions).  With equal σ it
-        gives τ² = s² − σ² (s² the sample variance), where ML gives
-        (n−1)/n · s² − σ².
-
-        τ² comes from arar_math.ml_overdispersion with reml=True, the same
-        likelihood fit the other tools use for overdispersion (with ML there).
-
-        The SE is the usual plug-in √(1/Σw*), which does not include the
-        uncertainty of τ² itself.
-
-        Returns 1σ uncertainties throughout.
+        with wᵢ = 1/(σᵢ² + τ²), W = Σ wᵢ (arar_math.ml_overdispersion,
+        reml=True).  The log W term accounts for μ being estimated from the
+        same data, so τ² is not biased low at small n: with equal σ it gives
+        τ² = s² − σ², where ML gives (n−1)/n · s² − σ².  The SE √(1/W) does
+        not include the uncertainty of τ².  1σ throughout.
         """
         n = len(data)
         if n < 2:

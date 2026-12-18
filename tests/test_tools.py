@@ -935,11 +935,12 @@ def test_age_distribution_data_box():
     assert s2.has_R() and s2.input_mode == 'ratio', (len(s2.r_vals), s2.input_mode)
     ok('Append into an empty sample keeps the R values')
     from PyQt5.QtGui import QColor
-    ad.QColorDialog.getColor = staticmethod(lambda *a, **k: QColor('#123456'))
+    from PyQt5.QtWidgets import QColorDialog
+    QColorDialog.getColor = staticmethod(lambda *a, **k: QColor('#123456'))
     p._pick_color()
     assert p.s.color == '#123456' and '#123456' in p.sw.styleSheet(), p.s.color
     if sys.platform != 'darwin':     # macOS uses its own colour panel, without these
-        assert [ad.QColorDialog.customColor((k % 8) * 2 + k // 8).name()
+        assert [QColorDialog.customColor((k % 8) * 2 + k // 8).name()
                 for k in range(10)] == ad._PALETTE
     ok('clicking the swatch sets the sample colour')
 
@@ -1658,6 +1659,16 @@ def test_trapped_stack():
     r, ea, ei, ex = w._combined_plateau()
     assert r['method'] == 'wm_ratio' and r['n_trapped'] == 3 and r['e1s_trapped'] > 0
     assert ea >= r['e1s_trapped'] and ei >= ea
+    # by hand: every aliquot on one J, so ∂t/∂T = J/(λ(1 + J·F̄)) · Σ Êₖ (∂R/∂T)ₖ per ratio
+    st = [(i, s) for i in range(4) for k, s in enumerate(w._sessions[i]['steps_c'])
+          if k in w._sessions[i]['plateau']['ois']]
+    E = np.array([1 / s['err_r4039'] ** 2 for _, s in st]); E /= E.sum()
+    F = sum(e * s['r4039'] for e, (_, s) in zip(E, st))
+    dtdF = 0.0018 / (lam * (1 + 0.0018 * F)) / 1e6
+    g_typed = sum(e * s.get('dRdT', 0) for e, (i, s) in zip(E, st) if i in (0, 1))
+    g_own = sum(e * s.get('dRdT', 0) for e, (i, s) in zip(E, st) if i == 3)
+    close(r['e1s_trapped'], dtdF * math.hypot(g_typed * 3.0, g_own * w._sessions[3]['trapped']['sT']),
+          1e-9, 'n = steps trapped term by hand')
     w._do_redraw()
     assert 'full step weight' in w._lbl_stack_errors.text()
     ok('n = steps: each ratio once, and the note that corrected aliquots keep full weight')
